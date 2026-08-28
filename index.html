@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://eth.blockscout.com https://api.coingecko.com https://ethereum.publicnode.com https://cloudflare-eth.com https://eth.drpc.org https://1rpc.io; object-src 'none'; base-uri 'self'">
+  <title>CULT Max Supply</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=20260828-dark-hub">
+  <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <main id="universe-app">
+    <canvas id="universe-canvas" role="img" aria-label="Interactive spatial map of the CULT maximum supply"></canvas>
+    <div class="ambient-grid" aria-hidden="true"></div>
+
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-kicker">CULT DAO</span>
+        <h1>CULT Max Supply · <span id="brand-supply-total">6.666 T</span></h1>
+      </div>
+      <div class="topbar-actions">
+        <div id="data-status" class="data-status" role="status" aria-live="polite">
+          <i aria-hidden="true"></i>
+        </div>
+        <button id="refresh-data" class="quiet-button" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <aside id="detail-panel" class="detail-panel" aria-live="polite">
+      <div class="detail-heading">
+        <span id="detail-kicker">SYSTEM</span>
+        <button id="detail-close" type="button" aria-label="Close selection">×</button>
+      </div>
+      <h2 id="detail-title">CULT DAO</h2>
+      <p id="detail-description">Three distinct spaces. Their overlaps reveal shared holdings and dependencies.</p>
+      <dl id="detail-metrics" class="detail-metrics">
+        <div><dt>View</dt><dd>Entire system</dd></div>
+        <div><dt>Valuation</dt><dd>USD</dd></div>
+      </dl>
+      <a id="detail-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open on Etherscan ↗</a>
+    </aside>
+
+    <section class="legend" aria-label="Legend">
+      <button id="show-all" type="button" aria-label="Show all categories in full color" aria-pressed="true"><i class="legend-all"></i>All</button>
+      <button id="show-xray" type="button" aria-label="Show all categories transparently" aria-pressed="false"><i class="legend-xray"></i>X-Ray</button>
+      <button type="button" data-focus-group="cult" aria-label="Focus CULT holders" aria-pressed="false"><i class="legend-cult"></i>CULT</button>
+      <button type="button" data-focus-group="dcult" aria-label="Focus dCULT-backed holders" aria-pressed="false"><i class="legend-dcult"></i>dCULT</button>
+      <button type="button" data-focus-group="unicrypt" aria-label="Focus Unicrypt wallets" aria-pressed="false"><i class="legend-unicrypt"></i>Unicrypt</button>
+      <button type="button" data-focus-group="burn" aria-label="Focus inactive burn mass" aria-pressed="false"><i class="legend-burn"></i>Burn</button>
+      <button type="button" data-focus-group="treasury" aria-label="Focus Treasury" aria-pressed="false"><i class="legend-treasury"></i>Treasury</button>
+      <button type="button" data-focus-group="pool" aria-label="Focus CULT Pool and WETH" aria-pressed="false"><i class="legend-weth"></i>WETH</button>
+      <button type="button" data-focus-group="guardian" data-governance-filter="guardians" aria-label="Focus Guardian wallets" aria-pressed="false" disabled><i class="legend-guardian"></i>Guardians</button>
+      <button type="button" data-focus-group="eligible" data-governance-filter="eligible" aria-label="Focus eligible dCULT wallets" aria-pressed="false" disabled><i class="legend-eligible"></i>Eligible</button>
+      <button type="button" data-focus-group="ready" data-governance-filter="ready" aria-label="Focus voting-ready wallets" aria-pressed="false" disabled><i class="legend-ready"></i>Ready</button>
+    </section>
+
+    <div class="bottom-tools">
+      <p>Drag to orbit · Shift-drag to spin axis · Scroll to zoom · Select a sphere</p>
+      <div class="quote-switch" role="group" aria-label="Valuation currency">
+        <button type="button" data-quote="usd" aria-pressed="true">USD</button>
+        <button type="button" data-quote="eth" aria-pressed="false">ETH</button>
+      </div>
+    </div>
+
+    <section id="loading-screen" class="loading-screen" aria-label="Loading CULT data">
+      <div class="loading-progress" role="status" aria-label="Loading">
+        <i aria-hidden="true"></i>
+      </div>
+    </section>
+
+    <noscript>JavaScript must be enabled to use the interactive 3D map.</noscript>
+  </main>
+  <script type="module" src="app.js?v=20260828-dark-hub"></script>
+</body>
+</html>
