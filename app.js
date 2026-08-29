@@ -1,6 +1,6 @@
-import { CONFIG } from "./config.js?v=20260829-glow-semantics";
-import { fallbackUniverseData, loadUniverseData } from "./data-service.js?v=20260829-glow-semantics";
-import { UniverseScene } from "./scene.js?v=20260829-glow-semantics";
+import { CONFIG } from "./config.js?v=20260829-burn-focus";
+import { fallbackUniverseData, loadUniverseData } from "./data-service.js?v=20260829-burn-focus";
+import { UniverseScene } from "./scene.js?v=20260829-burn-focus";
 
 const dom = {
   status: document.getElementById("data-status"),

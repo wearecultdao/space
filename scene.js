@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { CONFIG } from "./config.js?v=20260829-glow-semantics";
-import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20260829-glow-semantics";
+import { CONFIG } from "./config.js?v=20260829-burn-focus";
+import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20260829-burn-focus";
 import { packSpheres } from "./supply-packing.js?v=20260828-dark-hub";
 
 const COLORS = Object.freeze({
@@ -2487,7 +2487,21 @@ export class UniverseScene {
           shellOpacity: material.uniforms?.shellOpacity?.value
         };
         this.selectionFocusMaterials.push(state);
-        if (matchesGroup) {
+        if (matchesGroup && object.userData.nestedPickContainer) {
+          // The Burn aggregate is also the transparent container for its
+          // non-duplicating inner breakdown. Never turn that envelope solid
+          // during Burn focus or it obscures the component bubbles.
+          if (state.shellOpacity != null) {
+            material.uniforms.shellOpacity.value = state.shellOpacity;
+          } else {
+            if (Number.isFinite(state.emissiveIntensity)) {
+              material.emissiveIntensity = state.emissiveIntensity;
+            }
+            material.opacity = state.opacity;
+            material.transparent = true;
+            material.depthWrite = false;
+          }
+        } else if (matchesGroup) {
           if (state.shellOpacity != null) {
             material.uniforms.shellOpacity.value = state.shellOpacity;
           } else {

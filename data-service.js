@@ -9,12 +9,12 @@ import {
   UNISWAP_V2_PAIR_ABI,
   UNISWAP_V3_FACTORY_ABI,
   UNISWAP_V3_POOL_ABI
-} from "./config.js?v=20260829-glow-semantics";
+} from "./config.js?v=20260829-burn-focus";
 import {
   UNICRYPT_ACTIVE_ALLOCATION_FALLBACKS,
   UNICRYPT_ACTIVE_FALLBACK_BLOCK,
   UNICRYPT_WALLETS
-} from "./unicrypt-wallets.js?v=20260829-glow-semantics";
+} from "./unicrypt-wallets.js?v=20260829-burn-focus";
 
 const { ethers } = window;
 const UNICRYPT_SET = new Set(UNICRYPT_WALLETS.map((address) => address.toLowerCase()));
