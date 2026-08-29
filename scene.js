@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { CONFIG } from "./config.js?v=20260829-burn-focus";
-import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20260829-burn-focus";
+import { CONFIG } from "./config.js?v=20260829-burn-arrows-total";
+import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20260829-burn-arrows-total";
 import { packSpheres } from "./supply-packing.js?v=20260828-dark-hub";
 
 const COLORS = Object.freeze({
@@ -493,6 +493,7 @@ export class UniverseScene {
     this.groupFocusAnchors = new Map();
     this.focusGroupCounts = new Map();
     this.portfolioOrbit = null;
+    this.burnNavigation = null;
     this.presentationTurn = null;
     this.autoRotateResumeAt = 0;
     this.cameraGoal = this.camera.position.clone();
@@ -609,6 +610,7 @@ export class UniverseScene {
     this.groupFocusAnchors = new Map();
     this.focusGroupCounts = new Map();
     this.portfolioOrbit = null;
+    this.burnNavigation = null;
     this.presentationTurn = null;
     this.clearSelection({ reapplyMode: false });
     while (this.root.children.length) {
@@ -1302,10 +1304,16 @@ export class UniverseScene {
         aggregateMesh.userData.baseComponent = breakdown.base;
         aggregateSelection.metrics = [
           ...aggregateSelection.metrics,
+          ["Browse Burn entries", "← / →"],
           ["Nested bubbles", "Breakdown only · no added packing volume"]
         ];
         const baseSelection = this.supplySelection(breakdown.base, data);
+        baseSelection.metrics = [
+          ...baseSelection.metrics,
+          ["Browse Burn entries", "← / →"]
+        ];
         aggregateMesh.userData.selection = baseSelection;
+        const burnNavigationRows = [{ mesh: aggregateMesh, selection: baseSelection }];
 
         breakdown.children.forEach(({ component, radius: childRadius, offset, color }) => {
           const childPosition = new THREE.Vector3(
@@ -1317,6 +1325,7 @@ export class UniverseScene {
           childSelection.description = `${childSelection.description} This visible inner bubble is already included in the Total Burn Aggregate and contributes no second packing volume.`;
           childSelection.metrics = [
             ...childSelection.metrics.filter(([label]) => label !== "Accounting"),
+            ["Browse Burn entries", "← / →"],
             ["Nested accounting", "Included once in Total Burn"],
             ["Accounting", component.verified ? "Verified / conserved" : "Fallback / conserved"]
           ];
@@ -1333,6 +1342,7 @@ export class UniverseScene {
           childMesh.userData.nestedPickParent = burnAggregateItem.id;
           this.interactive.push(childMesh);
           group.add(childMesh);
+          burnNavigationRows.push({ mesh: childMesh, selection: childSelection });
 
           const childRim = new THREE.Mesh(
             makeSphereGeometry(1, "high"),
@@ -1358,6 +1368,13 @@ export class UniverseScene {
         aggregateRim.userData.focusGroups = ["burn"];
         this.interactive.push(aggregateRim);
         group.add(aggregateRim);
+        this.burnNavigation = {
+          rows: [
+            { mesh: aggregateRim, selection: aggregateSelection },
+            ...burnNavigationRows
+          ],
+          aggregateRim
+        };
       }
     }
 
@@ -2413,6 +2430,31 @@ export class UniverseScene {
     const next = rows[nextIndex];
     this.selectObject(next.mesh);
     return next.selection;
+  }
+
+  navigateBurn(direction) {
+    const rows = this.burnNavigation?.rows || [];
+    const targetObject = this.selectionTarget?.object;
+    if (!rows.length || !targetObject) return null;
+    const step = Number(direction) < 0 ? -1 : 1;
+    const currentIndex = rows.findIndex((row) => row.mesh === targetObject);
+    const aggregateSelected = targetObject === this.burnNavigation.aggregateRim
+      || Boolean(targetObject.userData.nestedPickRim);
+    if (currentIndex < 0 && !aggregateSelected) return null;
+    const nextIndex = currentIndex < 0
+      ? step < 0 ? rows.length - 1 : 0
+      : (currentIndex + step + rows.length) % rows.length;
+    const next = rows[nextIndex];
+    const previousFastFocus = next.mesh.userData.disableFastFocus;
+    next.mesh.userData.disableFastFocus = true;
+    this.selectObject(next.mesh);
+    if (previousFastFocus === undefined) delete next.mesh.userData.disableFastFocus;
+    else next.mesh.userData.disableFastFocus = previousFastFocus;
+    return next.selection;
+  }
+
+  navigateSelection(direction) {
+    return this.navigateBurn(direction) || this.navigatePortfolio(direction);
   }
 
   addressHit(address) {

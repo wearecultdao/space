@@ -1,6 +1,6 @@
-import { CONFIG } from "./config.js?v=20260829-burn-focus";
-import { fallbackUniverseData, loadUniverseData } from "./data-service.js?v=20260829-burn-focus";
-import { UniverseScene } from "./scene.js?v=20260829-burn-focus";
+import { CONFIG } from "./config.js?v=20260829-burn-arrows-total";
+import { fallbackUniverseData, loadUniverseData } from "./data-service.js?v=20260829-burn-arrows-total";
+import { UniverseScene } from "./scene.js?v=20260829-burn-arrows-total";
 
 const dom = {
   status: document.getElementById("data-status"),
@@ -409,7 +409,7 @@ window.addEventListener("keydown", (event) => {
     target.isContentEditable
     || target.matches("input, textarea, select")
   )) return;
-  const selection = scene.navigatePortfolio(event.key === "ArrowLeft" ? -1 : 1);
+  const selection = scene.navigateSelection(event.key === "ArrowLeft" ? -1 : 1);
   if (selection) event.preventDefault();
 });
 
