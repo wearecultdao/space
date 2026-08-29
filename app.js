@@ -1,11 +1,14 @@
-import { CONFIG } from "./config.js?v=20260828-dark-hub";
-import { fallbackUniverseData, loadUniverseData } from "./data-service.js?v=20260828-dark-hub";
-import { UniverseScene } from "./scene.js?v=20260828-dark-hub";
+import { CONFIG } from "./config.js?v=20260829-glow-semantics";
+import { fallbackUniverseData, loadUniverseData } from "./data-service.js?v=20260829-glow-semantics";
+import { UniverseScene } from "./scene.js?v=20260829-glow-semantics";
 
 const dom = {
   status: document.getElementById("data-status"),
   refresh: document.getElementById("refresh-data"),
   loading: document.getElementById("loading-screen"),
+  walletSearch: document.getElementById("wallet-search"),
+  walletSearchInput: document.getElementById("wallet-search-input"),
+  walletSearchFeedback: document.getElementById("wallet-search-feedback"),
   detailPanel: document.getElementById("detail-panel"),
   detailKicker: document.getElementById("detail-kicker"),
   detailTitle: document.getElementById("detail-title"),
@@ -18,10 +21,13 @@ const dom = {
   showXray: document.getElementById("show-xray"),
   groupButtons: [...document.querySelectorAll("[data-focus-group]")],
   governanceButtons: [...document.querySelectorAll("[data-governance-filter]")],
+  curatedButtons: [...document.querySelectorAll("[data-curated-filter]")],
   labels: [...document.querySelectorAll("[data-label]")],
   viewButtons: [...document.querySelectorAll("[data-view]")],
   quoteButtons: [...document.querySelectorAll("[data-quote]")]
 };
+
+let walletSearchFeedbackTimer = null;
 
 const state = {
   data: fallbackUniverseData(),
@@ -36,13 +42,51 @@ const state = {
 const scene = new UniverseScene(document.getElementById("universe-canvas"), {
   onSelect: (selection) => {
     state.selection = selection;
-    setVisualModeActive(selection ? "xray" : state.visualMode);
+    setVisualModeActive(state.visualMode === "group"
+      ? "group"
+      : selection ? "xray" : state.visualMode);
     renderSelection(selection || undefined);
   },
   onLabels: updateLabels
 });
 
 scene.build(state.data);
+updateCuratedFilters();
+
+function setWalletSearchFeedback(message = "", tone = "") {
+  if (walletSearchFeedbackTimer) {
+    window.clearTimeout(walletSearchFeedbackTimer);
+    walletSearchFeedbackTimer = null;
+  }
+  dom.walletSearchFeedback.textContent = message;
+  dom.walletSearch.classList.toggle("is-error", tone === "error");
+  dom.walletSearch.classList.toggle("is-success", tone === "success");
+  dom.walletSearchInput.setAttribute("aria-invalid", String(tone === "error"));
+  if (tone === "success") {
+    walletSearchFeedbackTimer = window.setTimeout(() => {
+      walletSearchFeedbackTimer = null;
+      setWalletSearchFeedback();
+    }, 1800);
+  }
+}
+
+function findWalletAddress() {
+  const candidate = dom.walletSearchInput.value.trim();
+  if (!window.ethers?.utils?.isAddress(candidate)) {
+    setWalletSearchFeedback("Enter a valid Ethereum address.", "error");
+    dom.walletSearchInput.focus();
+    return;
+  }
+  const address = window.ethers.utils.getAddress(candidate);
+  const selection = scene.selectAddress(address);
+  if (!selection) {
+    setWalletSearchFeedback("Address not found in the loaded map.", "error");
+    dom.walletSearchInput.focus();
+    return;
+  }
+  dom.walletSearchInput.value = address;
+  setWalletSearchFeedback("Wallet highlighted.", "success");
+}
 
 function compactNumber(value, maximumFractionDigits = 2) {
   if (!Number.isFinite(Number(value))) return "—";
@@ -157,8 +201,13 @@ function renderSelection(selection = defaultSelection()) {
     row.append(term, detail);
     return row;
   }));
-  if (selection.address && window.ethers?.utils?.isAddress(selection.address)) {
-    dom.detailLink.href = `${CONFIG.network.explorer}${selection.address}`;
+  const explorerUrl = selection.explorerUrl
+    || (selection.address && window.ethers?.utils?.isAddress(selection.address)
+      ? `${CONFIG.network.explorer}${selection.address}`
+      : null);
+  if (explorerUrl) {
+    dom.detailLink.href = explorerUrl;
+    dom.detailLink.textContent = selection.linkLabel || "Open source ↗";
     dom.detailLink.hidden = false;
   } else {
     dom.detailLink.hidden = true;
@@ -253,6 +302,19 @@ function updateGovernanceFilters(data) {
   });
 }
 
+function updateCuratedFilters() {
+  dom.curatedButtons.forEach((button) => {
+    const filterKey = button.dataset.curatedFilter;
+    const definition = CONFIG.holderFilters?.[filterKey];
+    const count = scene.focusGroupCount(button.dataset.focusGroup);
+    const total = Number(definition?.addresses?.length || 0);
+    button.disabled = count <= 0;
+    button.title = count > 0
+      ? `${definition.label}: ${count.toLocaleString("en-CH")} currently represented of ${total.toLocaleString("en-CH")} curated addresses`
+      : `${definition?.label || button.textContent.trim()}: no wallet currently represented`;
+  });
+}
+
 function updateBrandSupply(data) {
   const trillions = Math.floor(Number(data.tokens.cult.totalSupply || 0) / 1e9) / 1000;
   dom.brandSupplyTotal.textContent = `${trillions.toLocaleString("en-CH", {
@@ -271,6 +333,7 @@ async function refresh() {
     const data = await loadUniverseData();
     state.data = data;
     scene.build(data);
+    updateCuratedFilters();
     updateBrandSupply(data);
     updateGovernanceFilters(data);
     scene.focus(state.view, true);
@@ -281,6 +344,7 @@ async function refresh() {
     state.data = fallbackUniverseData();
     state.data.warnings = [error.message || "Live data could not be loaded"];
     scene.build(state.data);
+    updateCuratedFilters();
     updateBrandSupply(state.data);
     updateGovernanceFilters(state.data);
     applySceneVisualMode();
@@ -320,6 +384,11 @@ dom.groupButtons.forEach((button) => {
 });
 
 dom.refresh.addEventListener("click", refresh);
+dom.walletSearch.addEventListener("submit", (event) => {
+  event.preventDefault();
+  findWalletAddress();
+});
+dom.walletSearchInput.addEventListener("input", () => setWalletSearchFeedback());
 dom.detailClose.addEventListener("click", () => {
   scene.clearSelection();
   state.selection = null;
@@ -327,11 +396,21 @@ dom.detailClose.addEventListener("click", () => {
   dom.detailPanel.hidden = true;
 });
 window.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
-  scene.clearSelection();
-  state.selection = null;
-  setVisualModeActive(state.visualMode);
-  renderSelection();
+  if (event.key === "Escape") {
+    scene.clearSelection();
+    state.selection = null;
+    setVisualModeActive(state.visualMode);
+    renderSelection();
+    return;
+  }
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  const target = event.target;
+  if (target instanceof HTMLElement && (
+    target.isContentEditable
+    || target.matches("input, textarea, select")
+  )) return;
+  const selection = scene.navigatePortfolio(event.key === "ArrowLeft" ? -1 : 1);
+  if (selection) event.preventDefault();
 });
 
 refresh();

@@ -161,6 +161,25 @@ const ledgerAtomsBeforeProjection = structuredClone(ledgerModel.atoms);
 const packingModel = buildSupplyPackingAtoms(ledgerModel, {
   unicrypt: {
     custodyAddress,
+    allocationVerified: true,
+    allocations: [
+      {
+        owner: "0x2222222222222222222222222222222222222222",
+        lockCount: 2,
+        remainingRaw: rawCult(200),
+        remaining: 200,
+        withdrawableRaw: rawCult(200),
+        withdrawable: 200
+      },
+      {
+        owner: "0x3333333333333333333333333333333333333333",
+        lockCount: 1,
+        remainingRaw: rawCult(30),
+        remaining: 30,
+        withdrawableRaw: "0",
+        withdrawable: 0
+      }
+    ],
     unclaimableLocks: [
       {
         lockId: "1420",
@@ -219,7 +238,23 @@ assert.equal(BigInt(projectedBurn.amountRaw), BigInt(rawCult(370)));
 const projectedCustody = packingModel.atoms.find((atom) => (
   atom.address?.toLowerCase() === custodyAddress
 ));
-assert.equal(projectedCustody.cultRaw, rawCult(230));
+assert.equal(projectedCustody, undefined, "claim bubbles must replace the claimable UNCX custody remainder");
+const projectedClaims = packingModel.atoms.filter((atom) => atom.role === "unicrypt-claim");
+assert.equal(projectedClaims.length, 2, "every active claim owner must receive one physical claim atom");
+assert.deepEqual(
+  projectedClaims.map((atom) => atom.address.toLowerCase()).sort(),
+  [
+    "0x2222222222222222222222222222222222222222",
+    "0x3333333333333333333333333333333333333333"
+  ],
+  "claim bubbles must retain beneficiary identity"
+);
+assert.equal(
+  projectedClaims.reduce((sum, atom) => sum + BigInt(atom.amountRaw), 0n),
+  BigInt(rawCult(230)),
+  "claim bubbles must exactly equal the custody remainder after unclaimable locks"
+);
+assert.ok(projectedClaims.every((atom) => atom.unicryptActive), "all claim bubbles must enter the Unicrypt filter");
 assert.equal(
   packingModel.atoms.reduce((sum, atom) => sum + BigInt(atom.amountRaw), 0n),
   BigInt(ledgerModel.totalRaw),
@@ -231,6 +266,9 @@ assert.equal(packingModel.stats.conserved, true);
 assert.equal(packingModel.stats.directBurnSourceCount, 2);
 assert.equal(packingModel.stats.unclaimableLockSourceCount, 2);
 assert.equal(packingModel.stats.unclaimableLockAtomCount, 0);
+assert.equal(packingModel.stats.unicryptClaimAtomCount, 2);
+assert.equal(packingModel.stats.unicryptClaimProjectedRaw, rawCult(230));
+assert.equal(packingModel.stats.unicryptCustodyRemainderCount, 0);
 
 const sample = Array.from({ length: 480 }, (_, index) => ({
   id: `wallet-${String(index).padStart(4, "0")}`,

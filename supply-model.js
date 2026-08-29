@@ -168,7 +168,7 @@ function atomCategory(row, cultRaw, dcultClaimRaw) {
   return "cult";
 }
 
-function makeAtom({ id, address = null, label, role, category, cultRaw = 0n, dcultClaimRaw = 0n, verified = false, unicrypt = false }) {
+function makeAtom({ id, address = null, label, role, category, cultRaw = 0n, dcultClaimRaw = 0n, verified = false, unicrypt = false, unicryptActive = null, unicryptAllocation = null }) {
   const amountRaw = cultRaw + dcultClaimRaw;
   return {
     id,
@@ -183,7 +183,9 @@ function makeAtom({ id, address = null, label, role, category, cultRaw = 0n, dcu
     cult: displayAmount(cultRaw),
     dcultClaim: displayAmount(dcultClaimRaw),
     verified: Boolean(verified),
-    unicrypt: Boolean(unicrypt)
+    unicrypt: Boolean(unicrypt),
+    unicryptActive: unicryptActive == null ? Boolean(unicrypt) : Boolean(unicryptActive),
+    unicryptAllocation
   };
 }
 
@@ -249,6 +251,10 @@ export function buildSupplyAtoms(data = {}) {
         special: false,
         verified: Boolean(row?.verified),
         unicrypt: Boolean(row?.unicrypt),
+        unicryptActive: hasOwn(row, "unicryptActive")
+          ? Boolean(row.unicryptActive)
+          : Boolean(row?.unicrypt),
+        unicryptAllocation: row?.unicryptAllocation || null,
         cultSourceRaw: 0n,
         dcultSourceRaw: 0n
       };
@@ -270,6 +276,8 @@ export function buildSupplyAtoms(data = {}) {
       if (dcultRaw > record.dcultSourceRaw) record.dcultSourceRaw = dcultRaw;
       record.verified = record.verified || Boolean(row?.verified);
       record.unicrypt = record.unicrypt || Boolean(row?.unicrypt);
+      record.unicryptActive = record.unicryptActive || Boolean(row?.unicryptActive);
+      if (!record.unicryptAllocation && row?.unicryptAllocation) record.unicryptAllocation = row.unicryptAllocation;
       if (record.role === "holder" && typeof row?.role === "string" && row.role) record.role = row.role;
       if ((!record.label || record.label === "Unknown holder") && row?.label) record.label = row.label;
     }
@@ -299,7 +307,9 @@ export function buildSupplyAtoms(data = {}) {
       cultRaw,
       dcultClaimRaw,
       verified: row.special || row.verified,
-      unicrypt: row.unicrypt
+      unicrypt: row.unicrypt,
+      unicryptActive: row.unicryptActive,
+      unicryptAllocation: row.unicryptAllocation
     }));
   });
 
@@ -409,6 +419,23 @@ function unclaimableLockRaw(lock, index) {
   );
 }
 
+function claimableAllocationRaw(allocation, index) {
+  for (const key of ["remainingRaw", "amountRaw", "cultRaw", "raw"]) {
+    if (!hasOwn(allocation, key) || String(allocation[key] ?? "").trim() === "") continue;
+    return strictProjectionRaw(
+      allocation[key],
+      `data.unicrypt.allocations[${index}].${key}`
+    );
+  }
+  if (hasOwn(allocation, "remaining")) {
+    const raw = decimalCultToRaw(allocation.remaining);
+    if (raw > 0n || Number(allocation.remaining) === 0) return raw;
+  }
+  throw new TypeError(
+    `data.unicrypt.allocations[${index}] requires remainingRaw, amountRaw, cultRaw, raw, or remaining`
+  );
+}
+
 function normalizedProjectionAddress(value) {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
@@ -417,9 +444,11 @@ function normalizedProjectionAddress(value) {
  * Project the exact ledger atoms into the physical supply packing.
  *
  * The ledger remains address-based. This pure projection deducts individually
- * attributable unclaimable locks from UNCX custody, then nests those locks and
- * the direct burn addresses inside one volume-equivalent physical burn atom.
- * Component metadata remains attached so the UI can disclose every source row.
+ * attributable unclaimable locks from UNCX custody, replaces the remaining
+ * custody balance with one volume-accurate atom per active beneficiary claim,
+ * then nests the unclaimable locks and direct burn addresses inside one
+ * volume-equivalent physical burn atom. Component metadata remains attached so
+ * the UI can disclose every source row without duplicating supply.
  */
 export function buildSupplyPackingAtoms(model = {}, data = {}) {
   if (!Array.isArray(model?.atoms)) throw new TypeError("model.atoms must be an array");
@@ -434,9 +463,29 @@ export function buildSupplyPackingAtoms(model = {}, data = {}) {
   const unclaimableLocks = Array.isArray(data?.unicrypt?.unclaimableLocks)
     ? data.unicrypt.unclaimableLocks
     : [];
-  const defaultCustodyAddress = data?.unicrypt?.custodyAddress;
+  const claimableAllocations = Array.isArray(data?.unicrypt?.allocations)
+    ? data.unicrypt.allocations
+    : [];
+  const defaultCustodyAddress = data?.unicrypt?.custodyAddress
+    ?? data?.unicrypt?.vestingContract;
   const custodyGroups = new Map();
   let unclaimableRaw = 0n;
+
+  const ensureCustodyGroup = (custodyAddress, label) => {
+    const custodyKey = normalizedProjectionAddress(custodyAddress);
+    if (!custodyKey) throw new TypeError(`${label}.custodyAddress is required`);
+    let group = custodyGroups.get(custodyKey);
+    if (!group) {
+      group = {
+        custodyAddress: String(custodyAddress).trim(),
+        locks: [],
+        claims: [],
+        amountRaw: 0n
+      };
+      custodyGroups.set(custodyKey, group);
+    }
+    return { custodyKey, group };
+  };
 
   unclaimableLocks.forEach((lock, index) => {
     if (!lock || typeof lock !== "object") {
@@ -445,18 +494,47 @@ export function buildSupplyPackingAtoms(model = {}, data = {}) {
     const amountRaw = unclaimableLockRaw(lock, index);
     if (amountRaw === 0n) return;
     const custodyAddress = lock.custodyAddress ?? lock.custody ?? defaultCustodyAddress;
-    const custodyKey = normalizedProjectionAddress(custodyAddress);
-    if (!custodyKey) {
-      throw new TypeError(`data.unicrypt.unclaimableLocks[${index}].custodyAddress is required`);
-    }
-    let group = custodyGroups.get(custodyKey);
-    if (!group) {
-      group = { custodyAddress: String(custodyAddress).trim(), locks: [], amountRaw: 0n };
-      custodyGroups.set(custodyKey, group);
-    }
+    const { group } = ensureCustodyGroup(
+      custodyAddress,
+      `data.unicrypt.unclaimableLocks[${index}]`
+    );
     group.amountRaw += amountRaw;
     group.locks.push({ lock, index, amountRaw });
     unclaimableRaw += amountRaw;
+  });
+
+  const unclaimableOwnerKeys = new Set(unclaimableLocks.map((lock) => (
+    normalizedProjectionAddress(lock.ownerAddress ?? lock.owner)
+  )).filter(Boolean));
+  let excludedUnclaimableAllocationCount = 0;
+  claimableAllocations.forEach((allocation, index) => {
+    if (!allocation || typeof allocation !== "object") {
+      throw new TypeError(`data.unicrypt.allocations[${index}] must be an object`);
+    }
+    const ownerAddress = allocation.ownerAddress ?? allocation.owner ?? allocation.address;
+    const ownerKey = normalizedProjectionAddress(ownerAddress);
+    if (!ownerKey) throw new TypeError(`data.unicrypt.allocations[${index}].owner is required`);
+    if (unclaimableOwnerKeys.has(ownerKey)) {
+      excludedUnclaimableAllocationCount += 1;
+      return;
+    }
+    const amountRaw = claimableAllocationRaw(allocation, index);
+    if (amountRaw === 0n) return;
+    const custodyAddress = allocation.custodyAddress
+      ?? allocation.custody
+      ?? defaultCustodyAddress;
+    const { group } = ensureCustodyGroup(
+      custodyAddress,
+      `data.unicrypt.allocations[${index}]`
+    );
+    group.claims.push({
+      key: `${ownerKey}:${index}`,
+      allocation,
+      index,
+      ownerAddress: String(ownerAddress).trim(),
+      ownerKey,
+      amountRaw
+    });
   });
 
   const custodyAdjustments = new Map();
@@ -476,15 +554,26 @@ export function buildSupplyPackingAtoms(model = {}, data = {}) {
         `Unclaimable lock amount ${group.amountRaw} exceeds UNCX custody ${custodyRaw.cultRaw} at ${group.custodyAddress}`
       );
     }
+    const remainingCultRaw = custodyRaw.cultRaw - group.amountRaw;
+    const claimSourceRaw = group.claims.reduce((sum, claim) => sum + claim.amountRaw, 0n);
+    const claimAllocation = claimSourceRaw > 0n && remainingCultRaw > 0n
+      ? apportion(group.claims, remainingCultRaw, (claim) => claim.amountRaw)
+      : new Map(group.claims.map((claim) => [claim.key, 0n]));
     custodyAdjustments.set(custodyKey, {
       source: custodyAtom,
-      remainingCultRaw: custodyRaw.cultRaw - group.amountRaw,
+      remainingCultRaw,
       dcultClaimRaw: custodyRaw.dcultClaimRaw,
+      claimSourceRaw,
+      claimAllocation,
       group
     });
   }
 
   const projectedAtoms = [];
+  let claimAtomCount = 0;
+  let claimSourceRaw = 0n;
+  let claimProjectedRaw = 0n;
+  let adjustedClaimCount = 0;
   for (const atom of sourceAtoms) {
     const custodyKey = normalizedProjectionAddress(atom.address);
     const adjustment = custodyAdjustments.get(custodyKey);
@@ -492,17 +581,61 @@ export function buildSupplyPackingAtoms(model = {}, data = {}) {
       projectedAtoms.push(atom);
       continue;
     }
-    const remainingAmountRaw = adjustment.remainingCultRaw + adjustment.dcultClaimRaw;
+    const splitIntoClaims = adjustment.claimSourceRaw > 0n;
+    const retainedCustodyCultRaw = splitIntoClaims ? 0n : adjustment.remainingCultRaw;
+    const remainingAmountRaw = retainedCustodyCultRaw + adjustment.dcultClaimRaw;
     if (remainingAmountRaw > 0n) {
       projectedAtoms.push({
         ...atom,
-        cultRaw: String(adjustment.remainingCultRaw),
+        cultRaw: String(retainedCustodyCultRaw),
         dcultClaimRaw: String(adjustment.dcultClaimRaw),
         amountRaw: String(remainingAmountRaw),
         amount: displayAmount(remainingAmountRaw),
-        cult: displayAmount(adjustment.remainingCultRaw),
+        cult: displayAmount(retainedCustodyCultRaw),
         dcultClaim: displayAmount(adjustment.dcultClaimRaw),
-        unicrypt: true
+        unicrypt: true,
+        unicryptActive: true
+      });
+    }
+
+    if (splitIntoClaims) {
+      adjustment.group.claims.forEach((claim) => {
+        const representedRaw = adjustment.claimAllocation.get(claim.key) || 0n;
+        if (representedRaw <= 0n) return;
+        const matchingOwnerAtom = sourceAtoms.find((candidate) => (
+          normalizedProjectionAddress(candidate.address) === claim.ownerKey
+          && candidate !== atom
+        ));
+        const ownerLabel = claim.allocation.label
+          || matchingOwnerAtom?.label
+          || shortAddress(claim.ownerAddress);
+        const claimAtom = makeAtom({
+          id: `unicrypt-claim:${claim.ownerKey}`,
+          address: claim.ownerAddress,
+          label: `UNCX claim · ${ownerLabel}`,
+          role: "unicrypt-claim",
+          category: "cult",
+          cultRaw: representedRaw,
+          dcultClaimRaw: 0n,
+          verified: Boolean(data?.unicrypt?.allocationVerified),
+          unicrypt: true,
+          unicryptActive: true,
+          unicryptAllocation: claim.allocation
+        });
+        projectedAtoms.push({
+          ...claimAtom,
+          custodyAddress: adjustment.group.custodyAddress,
+          custody: adjustment.group.custodyAddress,
+          ownerAddress: claim.ownerAddress,
+          owner: claim.ownerAddress,
+          claimSourceRaw: String(claim.amountRaw),
+          claimRepresentedRaw: String(representedRaw),
+          claimAdjusted: representedRaw !== claim.amountRaw
+        });
+        claimAtomCount += 1;
+        claimSourceRaw += claim.amountRaw;
+        claimProjectedRaw += representedRaw;
+        if (representedRaw !== claim.amountRaw) adjustedClaimCount += 1;
       });
     }
 
@@ -613,8 +746,15 @@ export function buildSupplyPackingAtoms(model = {}, data = {}) {
       projectedAtomCount: projectedAtoms.length,
       unicryptCustodySourceCount: custodyAdjustments.size,
       unicryptCustodyRemainderCount: [...custodyAdjustments.values()].filter((adjustment) => (
-        adjustment.remainingCultRaw + adjustment.dcultClaimRaw > 0n
+        (adjustment.claimSourceRaw <= 0n ? adjustment.remainingCultRaw : 0n)
+          + adjustment.dcultClaimRaw > 0n
       )).length,
+      unicryptClaimSourceCount: claimableAllocations.length,
+      unicryptClaimExcludedUnclaimableCount: excludedUnclaimableAllocationCount,
+      unicryptClaimAtomCount: claimAtomCount,
+      unicryptClaimSourceRaw: String(claimSourceRaw),
+      unicryptClaimProjectedRaw: String(claimProjectedRaw),
+      unicryptClaimAdjustedCount: adjustedClaimCount,
       unclaimableLockSourceCount: unclaimableLocks.length,
       unclaimableLockAtomCount: 0,
       unclaimableLockComponentCount: unicryptBurnAtoms.length,

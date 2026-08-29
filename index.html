@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://eth.blockscout.com https://api.coingecko.com https://ethereum.publicnode.com https://cloudflare-eth.com https://eth.drpc.org https://1rpc.io; object-src 'none'; base-uri 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://eth.blockscout.com https://base.blockscout.com https://polygon.blockscout.com https://api.coingecko.com https://ethereum.publicnode.com https://cloudflare-eth.com https://eth.drpc.org https://1rpc.io https://mainnet.base.org https://base.publicnode.com https://polygon-bor-rpc.publicnode.com https://polygon-rpc.com; object-src 'none'; base-uri 'self'">
   <title>CULT Max Supply</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=20260828-dark-hub">
+  <link rel="stylesheet" href="styles.css?v=20260829-glow-semantics">
   <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
   <script type="importmap">
     {
@@ -31,6 +31,12 @@
         <h1>CULT Max Supply · <span id="brand-supply-total">6.666 T</span></h1>
       </div>
       <div class="topbar-actions">
+        <form id="wallet-search" class="wallet-search" role="search" novalidate>
+          <label class="visually-hidden" for="wallet-search-input">Find a wallet address</label>
+          <input id="wallet-search-input" type="search" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Wallet address · 0x…" aria-describedby="wallet-search-feedback">
+          <button type="submit">Find</button>
+          <span id="wallet-search-feedback" class="wallet-search-feedback" role="status" aria-live="polite"></span>
+        </form>
         <div id="data-status" class="data-status" role="status" aria-live="polite">
           <i aria-hidden="true"></i>
         </div>
@@ -61,9 +67,12 @@
       <button type="button" data-focus-group="burn" aria-label="Focus inactive burn mass" aria-pressed="false"><i class="legend-burn"></i>Burn</button>
       <button type="button" data-focus-group="treasury" aria-label="Focus Treasury" aria-pressed="false"><i class="legend-treasury"></i>Treasury</button>
       <button type="button" data-focus-group="pool" aria-label="Focus CULT Pool and WETH" aria-pressed="false"><i class="legend-weth"></i>WETH</button>
+      <button type="button" data-focus-group="portfolio" aria-label="Focus external proposal and operating value references" aria-pressed="false"><i class="legend-portfolio"></i>Portfolio</button>
       <button type="button" data-focus-group="guardian" data-governance-filter="guardians" aria-label="Focus Guardian wallets" aria-pressed="false" disabled><i class="legend-guardian"></i>Guardians</button>
+      <button type="button" data-focus-group="preappointed" data-curated-filter="preappointed" aria-label="Focus historically pre-appointed Guardian wallets still represented in the supply" aria-pressed="false" disabled><i class="legend-preappointed"></i>Preappointed</button>
       <button type="button" data-focus-group="eligible" data-governance-filter="eligible" aria-label="Focus eligible dCULT wallets" aria-pressed="false" disabled><i class="legend-eligible"></i>Eligible</button>
       <button type="button" data-focus-group="ready" data-governance-filter="ready" aria-label="Focus voting-ready wallets" aria-pressed="false" disabled><i class="legend-ready"></i>Ready</button>
+      <button type="button" data-focus-group="devAllocation" data-curated-filter="devAllocation" aria-label="Focus Dev Allocation wallets still represented in the supply" aria-pressed="false" disabled><i class="legend-dev-allocation"></i>Dev Allocation</button>
     </section>
 
     <div class="bottom-tools">
@@ -82,6 +91,6 @@
 
     <noscript>JavaScript must be enabled to use the interactive 3D map.</noscript>
   </main>
-  <script type="module" src="app.js?v=20260828-dark-hub"></script>
+  <script type="module" src="app.js?v=20260829-glow-semantics"></script>
 </body>
 </html>

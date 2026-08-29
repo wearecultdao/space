@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js";
+import { CONFIG } from "./config.js?v=20260829-glow-semantics";
+import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20260829-glow-semantics";
 import { packSpheres } from "./supply-packing.js?v=20260828-dark-hub";
 
 const COLORS = Object.freeze({
@@ -15,6 +16,7 @@ const COLORS = Object.freeze({
   unicrypt: 0xb87880,
   lm: 0x00ff00,
   eth: 0xa8c7ff,
+  portfolio: 0x00ff66,
   neutral: 0xc7d1d8,
   universe: 0x78909c
 });
@@ -26,7 +28,27 @@ const BURN_VISUAL = Object.freeze({
 });
 
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-const FAST_FOCUS_GROUPS = new Set(["treasury", "unicrypt", "guardian"]);
+const FAST_FOCUS_GROUPS = new Set([
+  "treasury",
+  "unicrypt",
+  "guardian",
+  "preappointed",
+  "devAllocation"
+]);
+const CURATED_HOLDER_GROUPS = Object.freeze(Object.fromEntries(
+  Object.entries(CONFIG.holderFilters || {}).map(([key, definition]) => [
+    key,
+    new Set((definition.addresses || []).map((address) => address.toLowerCase()))
+  ])
+));
+
+function curatedHolderGroups(address) {
+  const normalized = String(address || "").toLowerCase();
+  if (!normalized) return [];
+  return Object.entries(CURATED_HOLDER_GROUPS)
+    .filter(([, addresses]) => addresses.has(normalized))
+    .map(([key]) => key);
+}
 
 function hashString(value) {
   let hash = 2166136261;
@@ -463,11 +485,14 @@ export class UniverseScene {
     this.supplyLabels = {};
     this.currentView = "dao";
     this.selectionHalo = null;
+    this.selectionFill = null;
     this.selectionFocusMaterials = [];
     this.selectionTarget = null;
     this.xrayMode = false;
     this.focusGroup = null;
     this.groupFocusAnchors = new Map();
+    this.focusGroupCounts = new Map();
+    this.portfolioOrbit = null;
     this.presentationTurn = null;
     this.autoRotateResumeAt = 0;
     this.cameraGoal = this.camera.position.clone();
@@ -582,6 +607,8 @@ export class UniverseScene {
     this.supplyGroup = null;
     this.supplyLabels = {};
     this.groupFocusAnchors = new Map();
+    this.focusGroupCounts = new Map();
+    this.portfolioOrbit = null;
     this.presentationTurn = null;
     this.clearSelection({ reapplyMode: false });
     while (this.root.children.length) {
@@ -760,7 +787,7 @@ export class UniverseScene {
     if (atom.role === "burn" || atom.category === "burn") return "burn";
     if (atom.role === "treasury" || atom.category === "treasury") return "treasury";
     if (atom.role === "pool" || atom.category === "pool") return "cult";
-    if (atom.unicrypt) return "unicrypt";
+    if (atom.unicryptActive) return "unicrypt";
     if (atom.category === "mixed") return "mixed";
     if (atom.category === "dcult" || String(atom.role || "").startsWith("dcult")) return "dcult";
     return "cult";
@@ -779,6 +806,7 @@ export class UniverseScene {
     if (governance?.isGuardian) groups.push("guardian");
     if (governance?.eligible) groups.push("eligible");
     if (governance?.ready) groups.push("ready");
+    groups.push(...curatedHolderGroups(address));
     return [...new Set(groups)];
   }
 
@@ -786,22 +814,38 @@ export class UniverseScene {
     const visualCategory = this.supplyVisualCategory(atom);
     const burnAggregate = atom.role === "burn" && Array.isArray(atom.components);
     const unicryptBurn = atom.role === "unicrypt-burn";
+    const unicryptClaim = atom.role === "unicrypt-claim";
     const selectionCategory = burnAggregate
       ? "burnAggregate"
       : unicryptBurn
         ? "unicryptBurn"
-        : atom.unicrypt ? "unicrypt" : visualCategory;
+        : unicryptClaim
+          ? "unicryptClaim"
+        : atom.unicryptActive ? "unicrypt" : visualCategory;
     const copy = {
       burn: ["BURN WALLET", "Inactive CULT held by a burn address."],
       burnAggregate: ["TOTAL BURN", "One volume-accurate outer sphere containing every inactive CULT unit: both direct burn addresses and both unclaimable UNCX locks. The three inner bubbles are non-duplicating subdivisions."],
       unicryptBurn: ["UNCLAIMABLE VIA UNCX", "CULT still held by the UNCX vesting contract but assigned to an owner that cannot execute the withdrawal."],
+      unicryptClaim: ["UNICRYPT / UNCX CLAIM", "One active beneficiary claim replacing its exact share of CULT held in UNCX custody. This bubble is a non-duplicating subdivision of that custody balance."],
       treasury: ["TREASURY", "Protocol treasury embedded at the exposed seam between the CULT and dCULT regions."],
       pool: ["UNISWAP POOL", "The CULT reserve of the CULT/WETH pair. Its WETH counterpart remains outside the max-supply sphere."],
-      unicrypt: ["UNICRYPT / UNCX", "A curated vesting wallet identified within the conserved CULT supply."],
+      unicrypt: ["UNICRYPT / UNCX", "An active UNCX custody or allocation identity with CULT still remaining in vesting."],
       mixed: ["CULT + dCULT", "One wallet combining direct CULT and a dCULT-backed claim, shown once in the conserved supply."],
       dcult: ["dCULT CLAIM", "A holder claim replacing its proportional share of CULT locked in the dCULT contract."],
       cult: ["CULT HOLDER", "A direct CULT balance inside the conserved maximum-supply packing."]
     }[selectionCategory];
+    const historicalLabels = curatedHolderGroups(atom.address)
+      .map((key) => CONFIG.holderFilters?.[key]?.selectionLabel)
+      .filter(Boolean);
+    const governance = (data.governance?.wallets || []).find((wallet) => (
+      String(wallet.address || "").toLowerCase() === String(atom.address || "").toLowerCase()
+    ));
+    const filterLabels = [
+      ...historicalLabels,
+      ...(governance?.isGuardian ? ["Guardian"] : []),
+      ...(governance?.eligible ? ["Eligible voter"] : []),
+      ...(governance?.ready ? ["Ready voter"] : [])
+    ];
     return {
       kind: "wallet",
       kicker: copy[0],
@@ -819,16 +863,41 @@ export class UniverseScene {
               : `${component.label} · ${shortAddress(component.address)}`,
             { amount: component.amount, symbol: "CULT" }
           ])
+          : unicryptClaim
+            ? [["CULT claim represented", { amount: atom.cult, symbol: "CULT" }]]
           : atom.cult > 0 ? [["Direct CULT", { amount: atom.cult, symbol: "CULT" }]] : []),
         ...(atom.dcultClaim > 0 ? [["dCULT-backed claim", { amount: atom.dcultClaim, symbol: "CULT" }]] : []),
-        ...(atom.unicrypt ? [["Unicrypt / UNCX", "Curated vesting identity"]] : []),
+        ...(atom.unicryptActive ? (() => {
+          const allocation = atom.unicryptAllocation;
+          const isCustody = String(atom.address || "").toLowerCase() === String(data.unicrypt?.vestingContract || "").toLowerCase();
+          if (isCustody) return [
+            ["UNCX status", "Active vesting custody"],
+            ["Claimable allocations", { amount: atom.cult, symbol: "CULT" }],
+            ["Inactive via UNCX", { amount: data.unicrypt?.unclaimableSupply || 0, symbol: "CULT" }],
+            ["Allocation source", data.unicrypt?.allocationVerified ? "Live on-chain" : "Verified Hub fallback"]
+          ];
+          if (!allocation) return [["UNCX status", "Active allocation"]];
+          return [
+            ["UNCX status", allocation.withdrawable > 0 ? "Withdrawal available" : "Still vesting"],
+            ["Remaining in UNCX", { amount: allocation.remaining, symbol: "CULT" }],
+            ["Withdrawable now", { amount: allocation.withdrawable, symbol: "CULT" }],
+            ["UNCX locks", allocation.lockCount],
+            ...(unicryptClaim ? [
+              ["UNCX custody", shortAddress(atom.custodyAddress)],
+              ["Allocation source", data.unicrypt?.allocationVerified ? "Live on-chain" : "Verified Hub fallback"]
+            ] : [])
+          ];
+        })() : []),
+        ...(filterLabels.length ? [["Filter labels", [...new Set(filterLabels)].join(" · ")]] : []),
         ...(unicryptBurn ? [
           ["Status", "Unclaimable · effectively burned"],
           ["UNCX lock", atom.lockId || "—"],
           ["UNCX custody", shortAddress(atom.custodyAddress)],
           ["Lock owner", shortAddress(atom.ownerAddress || atom.address)]
         ] : []),
-        ["Accounting", atom.verified ? "Verified / conserved" : "Indexer-weighted / conserved"]
+        ["Accounting", unicryptClaim
+          ? data.unicrypt?.allocationVerified ? "Live / conserved" : "Hub fallback / conserved"
+          : atom.verified ? "Verified / conserved" : "Indexer-weighted / conserved"]
       ]
     };
   }
@@ -843,14 +912,14 @@ export class UniverseScene {
       .filter((atom) => atom.role === "burn")
       .sort((first, second) => Number(second.amount || 0) - Number(first.amount || 0));
     const unicryptAtoms = model.atoms
-      .filter((atom) => atom.unicrypt)
+      .filter((atom) => atom.unicryptActive)
       .sort((first, second) => Number(second.amount || 0) - Number(first.amount || 0));
     const burnAggregateId = burnAtoms[0]?.id ?? null;
     const unicryptAnchorId = unicryptAtoms[0]?.id ?? null;
     const input = model.atoms.map((atom) => ({
       ...atom,
       radius: Math.max(minimumDisplayRadius, theoreticalRadius * Math.cbrt(Math.max(0, atom.amount) / total)),
-      clusterKey: atom.unicrypt
+      clusterKey: atom.unicryptActive
         ? "unicrypt"
         : atom.category === "mixed" ? "dcult" : this.supplyVisualCategory(atom),
       surfacePriority: atom.role === "pool"
@@ -1110,6 +1179,18 @@ export class UniverseScene {
             item.apertureDirection = { x: aperture.x, y: aperture.y, z: aperture.z };
           }
         });
+        if (packing.gravityCenter) {
+          const gravityCenter = new THREE.Vector3(
+            packing.gravityCenter.x,
+            packing.gravityCenter.y,
+            packing.gravityCenter.z
+          ).sub(packingCenter).applyQuaternion(presentationRotation).add(packingCenter);
+          packing.gravityCenter = {
+            x: gravityCenter.x,
+            y: gravityCenter.y,
+            z: gravityCenter.z
+          };
+        }
       }
     }
     const group = new THREE.Group();
@@ -1199,7 +1280,7 @@ export class UniverseScene {
       mesh.position.copy(row.position);
       mesh.scale.setScalar(row.item.radius);
       mesh.userData.selection = row.selection;
-      mesh.userData.selectionColor = row.item.unicrypt
+      mesh.userData.selectionColor = row.item.unicryptActive
         ? COLORS.unicrypt
         : style.selectionColor ?? style.color;
       mesh.userData.focusGroups = row.focusGroups;
@@ -1375,10 +1456,45 @@ export class UniverseScene {
       framingRadius = Math.max(framingRadius, center.distanceTo(wethPosition) + wethRadius + 0.18);
     }
 
+    const burnOrbitPosition = burnAggregateItem
+      ? new THREE.Vector3(
+        burnAggregateItem.position.x,
+        burnAggregateItem.position.y,
+        burnAggregateItem.position.z
+      )
+      : null;
+    const poolOrbitPosition = poolItem
+      ? new THREE.Vector3(poolItem.position.x, poolItem.position.y, poolItem.position.z)
+      : null;
+    const orbitAxis = burnOrbitPosition && poolOrbitPosition
+      ? poolOrbitPosition.clone().sub(burnOrbitPosition).normalize()
+      : new THREE.Vector3(1, 0, 0);
+    const orbitCenter = packing.gravityCenter
+      ? new THREE.Vector3(
+        packing.gravityCenter.x,
+        packing.gravityCenter.y,
+        packing.gravityCenter.z
+      )
+      : center.clone();
+
+    const portfolioLayout = this.addPortfolioReferences({
+      data,
+      group,
+      center,
+      orbitCenter,
+      orbitAxis,
+      shellRadius: radius,
+      theoreticalRadius,
+      total
+    });
+    framingRadius = Math.max(framingRadius, portfolioLayout.framingRadius);
+
     const groupAnchorSums = new Map();
+    this.focusGroupCounts = new Map();
     supplyRows.forEach((row) => {
       const weight = Math.max(1e-9, row.item.radius ** 3);
       row.focusGroups.forEach((groupName) => {
+        this.focusGroupCounts.set(groupName, (this.focusGroupCounts.get(groupName) || 0) + 1);
         const entry = groupAnchorSums.get(groupName) || { weighted: new THREE.Vector3(), weight: 0 };
         entry.weighted.addScaledVector(row.position, weight);
         entry.weight += weight;
@@ -1392,6 +1508,7 @@ export class UniverseScene {
       ])
     );
     if (poolFocusAnchor) this.groupFocusAnchors.set("pool", poolFocusAnchor);
+    if (portfolioLayout.focusAnchor) this.groupFocusAnchors.set("portfolio", portfolioLayout.focusAnchor);
 
     this.supplyGroup = group;
     this.supplyModel = model;
@@ -1402,6 +1519,147 @@ export class UniverseScene {
       shellRadius: radius,
       label: center.clone().add(new THREE.Vector3(0, radius * 0.83, 0)),
       unicryptLabel: null
+    };
+  }
+
+  addPortfolioReferences({ data, group, center, orbitCenter, orbitAxis, shellRadius, theoreticalRadius, total }) {
+    const references = (data.portfolio?.references || [])
+      .filter((reference) => Number(reference.valueUsd || 0) > 0)
+      .slice()
+      .sort((first, second) => Number(second.valueUsd || 0) - Number(first.valueUsd || 0));
+    const cultUsd = Number(data.market?.cultUsd || 0);
+    const supplyValueUsd = Number(total || 0) * cultUsd;
+    if (!references.length || !(supplyValueUsd > 0)) {
+      return { framingRadius: shellRadius, focusAnchor: null, rows: [] };
+    }
+
+    const radii = references.map((reference) => Math.max(
+      0.075,
+      theoreticalRadius * Math.cbrt(Number(reference.valueUsd || 0) / supplyValueUsd)
+    ));
+    const maxRadius = Math.max(...radii);
+    const normal = orbitAxis.clone().normalize();
+    const offsetToSupplyCenter = center.clone().sub(orbitCenter);
+    const axialOffset = Math.abs(offsetToSupplyCenter.dot(normal));
+    const perpendicularOffset = Math.sqrt(Math.max(
+      0,
+      offsetToSupplyCenter.lengthSq() - axialOffset * axialOffset
+    ));
+    const requiredSurfaceDistance = shellRadius + maxRadius + 0.42;
+    const radialRequirement = axialOffset < requiredSurfaceDistance
+      ? Math.sqrt(requiredSurfaceDistance ** 2 - axialOffset ** 2)
+      : 0;
+    const orbitClearance = Math.max(0.8, shellRadius * 0.12);
+    const orbitRadius = Math.max(
+      shellRadius + maxRadius * 0.72,
+      perpendicularOffset + radialRequirement
+    ) + orbitClearance;
+
+    const orientationGroup = new THREE.Group();
+    orientationGroup.name = "portfolio-equator";
+    orientationGroup.position.copy(orbitCenter);
+    orientationGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
+    const spinGroup = new THREE.Group();
+    spinGroup.name = "portfolio-orbit";
+    orientationGroup.add(spinGroup);
+    group.add(orientationGroup);
+
+    const rows = [];
+    const startAngle = 0.36;
+    references.forEach((reference, index) => {
+      const radius = radii[index];
+      const angle = startAngle + index / references.length * Math.PI * 2;
+      const baseZ = Math.sin(index * 2.17 + 0.4) * Math.min(0.07, 0.025 + radius * 0.025);
+      const position = new THREE.Vector3(
+        Math.cos(angle) * orbitRadius,
+        Math.sin(angle) * orbitRadius,
+        baseZ
+      );
+      const networks = reference.networks
+        .map((key) => CONFIG.portfolio?.networks?.[key]?.name || key)
+        .join(" · ");
+      const meaningfulAssetValue = Math.max(1, Number(reference.valueUsd || 0) * 0.001);
+      const symbols = [...new Set(reference.assets
+        .filter((asset) => Number(asset.valueUsd || 0) >= meaningfulAssetValue)
+        .map((asset) => asset.symbol)
+        .filter(Boolean))]
+        .slice(0, 6)
+        .join(" · ");
+      const stream = reference.stream;
+      const selection = {
+        kind: "portfolio-reference",
+        kicker: "EXTERNAL VALUE REFERENCE",
+        title: reference.label,
+        description: "One value-scaled reference bubble orbiting the Burn–Pool contact equator. It does not add assets to the conserved CULT maximum-supply packing.",
+        address: reference.addresses[0],
+        addresses: reference.addresses,
+        explorerUrl: reference.explorerUrl,
+        valueUsd: reference.valueUsd,
+        metrics: [
+          ["Proposal / unit", reference.proposal],
+          ["Browse investments", "← / →"],
+          ["Source wallets", reference.addresses.length],
+          ["Networks", networks],
+          ["Priced assets", symbols || reference.pricedAssets],
+          ...(stream ? [
+            ["Direct IDRISS", { amount: stream.directAmount, symbol: stream.symbol }],
+            ["Sablier remaining", { amount: stream.remaining, symbol: stream.symbol }],
+            ["Stream source", stream.verified ? "On-chain · LT3-8453-1980" : "Verified fallback · LT3-8453-1980"]
+          ] : []),
+          ...(reference.innerCultAmount > 0 ? [
+            ["CULT reference", { amount: reference.innerCultAmount, symbol: "CULT" }],
+            ["CULT accounting", "Already represented inside"]
+          ] : []),
+          ["Accounting", "Reference only · not added"]
+        ]
+      };
+      const portfolioMaterial = makeNodeMaterial(COLORS.portfolio, { opacity: 0.58, emissive: 0.2 });
+      portfolioMaterial.depthWrite = false;
+      const mesh = new THREE.Mesh(makeSphereGeometry(1, "high"), portfolioMaterial);
+      mesh.position.copy(position);
+      mesh.scale.setScalar(radius);
+      mesh.userData.selection = selection;
+      mesh.userData.selectionColor = COLORS.portfolio;
+      mesh.userData.focusGroups = ["portfolio"];
+      mesh.userData.dynamicOrbit = true;
+      this.interactive.push(mesh);
+      spinGroup.add(mesh);
+
+      const rim = new THREE.Mesh(
+        makeSphereGeometry(1, "high"),
+        makeShellMaterial(COLORS.portfolio, 0.32)
+      );
+      rim.position.copy(position);
+      rim.scale.setScalar(radius * 1.03);
+      rim.renderOrder = 2;
+      rim.userData.focusGroups = ["portfolio"];
+      spinGroup.add(rim);
+
+      rows.push({
+        mesh,
+        rim,
+        radius,
+        baseZ,
+        wobbleAmplitude: Math.min(0.045, 0.016 + radius * 0.018),
+        wobblePhase: index * 1.73,
+        reference,
+        selection
+      });
+    });
+
+    this.portfolioOrbit = {
+      spinGroup,
+      rows,
+      speed: 0.016,
+      initialAngle: 0
+    };
+    const framingRadius = Math.sqrt(
+      axialOffset ** 2 + (orbitRadius + perpendicularOffset) ** 2
+    ) + maxRadius + 0.24;
+    return {
+      framingRadius: Math.max(shellRadius, framingRadius),
+      focusAnchor: orbitCenter.clone(),
+      rows
     };
   }
 
@@ -2021,13 +2279,18 @@ export class UniverseScene {
       const worldNormal = hit.face.normal.clone().applyMatrix3(normalMatrix).normalize();
       return Math.abs(worldNormal.dot(this.raycaster.ray.direction)) <= 0.56;
     };
+    // The transparent Burn aggregate often sits in front of ordinary wallet
+    // spheres. Treat it as a fallback picking surface: the nearest concrete
+    // wallet or nested Burn component along the ray must win first.
+    const concreteHit = candidates.find((hit) => (
+      !hit.object.userData.nestedPickContainer
+      && !hit.object.userData.nestedPickRim
+      && this.selectionForHit(hit)?.kind !== "cluster"
+    ));
+    if (concreteHit) return concreteHit;
     const nestedContainerHit = candidates.find((hit) => hit.object.userData.nestedPickContainer);
     if (nestedContainerHit) {
       const containerId = nestedContainerHit.object.userData.nestedPickContainer;
-      const nestedChildHit = candidates.find((hit) => (
-        hit.object.userData.nestedPickParent === containerId
-      ));
-      if (nestedChildHit) return nestedChildHit;
       const nestedRimHit = candidates.find((hit) => (
         hit.object.userData.nestedPickRim === containerId && isSilhouetteRimHit(hit)
       ));
@@ -2055,12 +2318,18 @@ export class UniverseScene {
     this.selectionTarget = { object: hit.object, instanceId };
     if (selection.kind !== "cluster") {
       const object = hit.object;
+      const focusGroups = object.userData.focusGroups || [];
+      const glowColor = selection.kind === "portfolio-reference" || focusGroups.includes("portfolio")
+        ? COLORS.portfolio
+        : focusGroups.includes("treasury")
+          ? COLORS.treasury
+          : focusGroups.includes("burn") ? COLORS.burn : 0xffffff;
       const groupedVisuals = object.userData.selectionGroupVisuals;
       if (groupedVisuals?.length) {
         const glowGroup = new THREE.Group();
         glowGroup.userData.glowMeshes = [];
         groupedVisuals.forEach((visual) => {
-          const glow = new THREE.Mesh(makeSphereGeometry(1, "high"), makeGlowMaterial(visual.color));
+          const glow = new THREE.Mesh(makeSphereGeometry(1, "high"), makeGlowMaterial(glowColor));
           glow.position.copy(visual.position);
           glow.userData.baseRadius = Math.max(0.12, visual.radius * 1.13);
           glow.scale.setScalar(glow.userData.baseRadius);
@@ -2096,9 +2365,24 @@ export class UniverseScene {
             ?? object.material?.uniforms?.shellColor?.value?.getHex?.()
             ?? 0xffffff;
           const colorPair = Number.isInteger(hit.instanceId) ? object.userData.instanceColorPair : null;
+          const canShowSolidSelection = !object.userData.nestedPickContainer
+            && !object.userData.nestedPickRim;
+          if (canShowSolidSelection) {
+            const fillMaterial = makeNodeMaterial(colorPair?.[0] ?? color, {
+              opacity: 1,
+              emissive: 0.82
+            });
+            fillMaterial.depthTest = false;
+            fillMaterial.depthWrite = false;
+            this.selectionFill = new THREE.Mesh(makeSphereGeometry(1, "high"), fillMaterial);
+            this.selectionFill.position.copy(center);
+            this.selectionFill.scale.setScalar(radius);
+            this.selectionFill.renderOrder = 7;
+            this.root.add(this.selectionFill);
+          }
           this.selectionHalo = new THREE.Mesh(
             makeSphereGeometry(1, "high"),
-            makeGlowMaterial(colorPair?.[0] ?? color, colorPair?.[1] ?? color)
+            makeGlowMaterial(glowColor)
           );
           this.selectionHalo.position.copy(center);
           this.selectionHalo.userData.baseRadius = Math.max(0.12, radius * 1.075);
@@ -2119,6 +2403,63 @@ export class UniverseScene {
     this.selectHit({ object, instanceId, distance: 0 });
   }
 
+  navigatePortfolio(direction) {
+    const rows = this.portfolioOrbit?.rows || [];
+    if (!rows.length || !this.selectionTarget?.object) return null;
+    const currentIndex = rows.findIndex((row) => row.mesh === this.selectionTarget.object);
+    if (currentIndex < 0) return null;
+    const step = Number(direction) < 0 ? -1 : 1;
+    const nextIndex = (currentIndex + step + rows.length) % rows.length;
+    const next = rows[nextIndex];
+    this.selectObject(next.mesh);
+    return next.selection;
+  }
+
+  addressHit(address) {
+    const normalized = String(address || "").trim().toLowerCase();
+    if (!normalized) return null;
+    const matches = (selection) => {
+      if (!selection) return false;
+      if (String(selection.address || "").toLowerCase() === normalized) return true;
+      return (selection.addresses || []).some((candidate) => String(candidate).toLowerCase() === normalized);
+    };
+    // Curated aggregate addresses intentionally resolve to their external
+    // proposal bubble first; the corresponding CULT balance remains visible
+    // and conserved in its original inner wallet sphere.
+    for (const portfolioOnly of [true, false]) {
+      for (const object of this.interactive) {
+        if (!this.isEffectivelyVisible(object)) continue;
+        if (object.isInstancedMesh) {
+          if (portfolioOnly) continue;
+          const selections = object.userData.instanceSelections || [];
+          const instanceId = selections.findIndex(matches);
+          if (instanceId >= 0) return { object, instanceId, distance: 0 };
+          continue;
+        }
+        const selection = object.userData.selection;
+        if (portfolioOnly !== (selection?.kind === "portfolio-reference")) continue;
+        if (matches(selection)) return { object, instanceId: null, distance: 0 };
+      }
+    }
+    return null;
+  }
+
+  selectAddress(address) {
+    const hit = this.addressHit(address);
+    if (!hit) return null;
+    const selection = this.selectionForHit(hit);
+    if (!selection) return null;
+    const instanceId = Number.isInteger(hit.instanceId) ? hit.instanceId : null;
+    if (this.selectionTarget?.object === hit.object
+      && this.selectionTarget.instanceId === instanceId) {
+      if (!hit.object.userData.disableFastFocus) this.fastRotateTo(this.anchorForHit(hit));
+      this.onSelect?.(selection);
+      return selection;
+    }
+    this.selectHit(hit);
+    return selection;
+  }
+
   applySelectionFocus(hit = null, selection = null, focusGroup = null) {
     if (!this.supplyGroup || this.currentView !== "dao") return;
     const selectedObjects = new Set(selection
@@ -2131,7 +2472,7 @@ export class UniverseScene {
       const matchesGroup = focusGroup && object.userData.focusGroups?.includes(focusGroup);
       // A regular selected sphere remains fully lit. An instanced batch must
       // dim as one draw call; its selected wallet stays explicit via the halo.
-      if (matchesGroup || (selectedObjects.has(object) && !object.isInstancedMesh)) return;
+      if (selectedObjects.has(object) && !object.isInstancedMesh) return;
       const materials = Array.isArray(object.material) ? object.material : [object.material];
       materials.forEach((material) => {
         if (seenMaterials.has(material)) return;
@@ -2146,7 +2487,18 @@ export class UniverseScene {
           shellOpacity: material.uniforms?.shellOpacity?.value
         };
         this.selectionFocusMaterials.push(state);
-        if (state.shellOpacity != null) {
+        if (matchesGroup) {
+          if (state.shellOpacity != null) {
+            material.uniforms.shellOpacity.value = state.shellOpacity;
+          } else {
+            if (Number.isFinite(state.emissiveIntensity)) {
+              material.emissiveIntensity = Math.max(state.emissiveIntensity, 0.18);
+            }
+            material.opacity = Math.max(state.opacity, 0.96);
+            material.transparent = material.opacity < 1;
+            material.depthWrite = true;
+          }
+        } else if (state.shellOpacity != null) {
           material.uniforms.shellOpacity.value = state.shellOpacity * 0.1;
         } else {
           if (Number.isFinite(state.emissiveIntensity)) {
@@ -2194,6 +2546,10 @@ export class UniverseScene {
     if (FAST_FOCUS_GROUPS.has(this.focusGroup)) {
       this.fastRotateTo(this.groupFocusAnchors.get(this.focusGroup));
     }
+  }
+
+  focusGroupCount(group) {
+    return Number(this.focusGroupCounts.get(group) || 0);
   }
 
   anchorForHit(hit) {
@@ -2249,6 +2605,17 @@ export class UniverseScene {
   clearSelection({ reapplyMode = true } = {}) {
     this.restoreSelectionFocus();
     this.selectionTarget = null;
+    if (this.selectionFill) {
+      this.root.remove(this.selectionFill);
+      this.selectionFill.geometry?.dispose();
+      if (this.selectionFill.material) {
+        const materials = Array.isArray(this.selectionFill.material)
+          ? this.selectionFill.material
+          : [this.selectionFill.material];
+        materials.forEach((material) => material.dispose());
+      }
+      this.selectionFill = null;
+    }
     if (this.selectionHalo) {
       this.root.remove(this.selectionHalo);
       this.selectionHalo.traverse((object) => {
@@ -2318,7 +2685,22 @@ export class UniverseScene {
         this.transitioning = false;
       }
     }
-    if (!reducedMotion) this.stars.rotation.y = elapsed * 0.0018;
+    if (!reducedMotion) {
+      this.stars.rotation.y = elapsed * 0.0018;
+      if (this.portfolioOrbit) {
+        this.portfolioOrbit.spinGroup.rotation.z = this.portfolioOrbit.initialAngle
+          + elapsed * this.portfolioOrbit.speed;
+        this.portfolioOrbit.rows.forEach((row) => {
+          const z = row.baseZ + Math.sin(elapsed * 0.42 + row.wobblePhase) * row.wobbleAmplitude;
+          row.mesh.position.z = z;
+          row.rim.position.z = z;
+        });
+      }
+    }
+    if (this.selectionHalo && this.selectionTarget?.object?.userData.dynamicOrbit) {
+      const anchor = this.anchorForHit(this.selectionTarget);
+      if (anchor) this.selectionHalo.position.copy(anchor);
+    }
     if (this.selectionHalo && !reducedMotion) {
       const pulse = 1 + Math.sin(elapsed * 2.2) * 0.025;
       const glows = this.selectionHalo.userData.glowMeshes || [this.selectionHalo];

@@ -50,7 +50,24 @@ export const UNICRYPT_WALLETS = Object.freeze([
   "0xfe895d85e1961a3a03d806b2df61d60d74775db5"
 ]);
 
+// Last verified active UNCX allocations from the Hub data. The application
+// refreshes the complete lock set on-chain when Ethereum RPC is available and
+// uses these rows only as a continuity fallback. Historical payout recipients
+// with no remaining allocation deliberately do not appear here.
+export const UNICRYPT_ACTIVE_FALLBACK_BLOCK = 25460894;
+export const UNICRYPT_ACTIVE_ALLOCATION_FALLBACKS = Object.freeze([
+  Object.freeze({ owner: "0xf0f9d895aca5c8678f706fb8216fa22957685a13", lockCount: 1, remainingRaw: "52083733333306760000000000014", withdrawableRaw: "52083733333306760000000000014", endEmission: 1675166400 }),
+  Object.freeze({ owner: "0xeba89da53802b4e224565f3380931b6d12a11f46", lockCount: 2, remainingRaw: "15680000000004000000000000003", withdrawableRaw: "15680000000004000000000000003", endEmission: 1675162800 }),
+  Object.freeze({ owner: "0x258f3ee2d43293dfd07ae5fa811757a73255e77c", lockCount: 1, remainingRaw: "15680000000004000000000000002", withdrawableRaw: "15680000000004000000000000002", endEmission: 1643713200 }),
+  Object.freeze({ owner: "0xdead000000000000000042069420694206942069", lockCount: 1, remainingRaw: "15680000000004000000000000002", withdrawableRaw: "15680000000004000000000000002", endEmission: 1643713200 }),
+  Object.freeze({ owner: "0xe55d60c4a48e46daea94ead27eb737bc7233c442", lockCount: 1, remainingRaw: "15680000000004000000000000002", withdrawableRaw: "15680000000004000000000000002", endEmission: 1643713200 }),
+  Object.freeze({ owner: "0xfe895d85e1961a3a03d806b2df61d60d74775db5", lockCount: 2, remainingRaw: "15680000000004000000000000002", withdrawableRaw: "15680000000004000000000000002", endEmission: 1643713200 }),
+  Object.freeze({ owner: "0x3a6dd6fcc82f1bad7aebec05f9e9b751aacbc091", lockCount: 1, remainingRaw: "1191148629176425091116238221", withdrawableRaw: "1191148629176425091116238220", endEmission: 1675162800 }),
+  Object.freeze({ owner: "0x2694a7810b4f578c1f3ee709cdad6e0fd56665c6", lockCount: 3, remainingRaw: "29894999999999999999999999", withdrawableRaw: "0", endEmission: 1988107200 }),
+  Object.freeze({ owner: "0x0f5f237e19a47e433c9b351c548ce4f6695d3b78", lockCount: 1, remainingRaw: "27280260878373504940475000", withdrawableRaw: "0", endEmission: 1787630100 })
+]);
+
 export const UNICRYPT_SOURCE = Object.freeze({
   label: "Unicrypt / UNCX Vesting",
-  description: "UNCX token-vesting contract and wallets curated in Cult Hub 2.0 as vesting recipients or lock owners."
+  description: "UNCX custody and lock owners with CULT still remaining in vesting. Fully withdrawn historical recipients revert to their ordinary CULT or dCULT phase."
 });

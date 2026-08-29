@@ -4,15 +4,23 @@ import {
   ERC20_ABI,
   MULTICALL3_ABI,
   POSITION_MANAGER_ABI,
+  SABLIER_LOCKUP_ABI,
   UNCX_VESTING_ABI,
   UNISWAP_V2_PAIR_ABI,
   UNISWAP_V3_FACTORY_ABI,
   UNISWAP_V3_POOL_ABI
-} from "./config.js?v=20260828-dark-hub";
-import { UNICRYPT_WALLETS } from "./unicrypt-wallets.js";
+} from "./config.js?v=20260829-glow-semantics";
+import {
+  UNICRYPT_ACTIVE_ALLOCATION_FALLBACKS,
+  UNICRYPT_ACTIVE_FALLBACK_BLOCK,
+  UNICRYPT_WALLETS
+} from "./unicrypt-wallets.js?v=20260829-glow-semantics";
 
 const { ethers } = window;
 const UNICRYPT_SET = new Set(UNICRYPT_WALLETS.map((address) => address.toLowerCase()));
+const UNCLAIMABLE_UNCX_OWNER_SET = new Set(
+  CONFIG.protocol.uncxUnclaimableLocks.map((lock) => lock.owner.toLowerCase())
+);
 const ZERO = ethers.BigNumber.from(0);
 const ZERO_ADDRESS = ethers.constants.AddressZero.toLowerCase();
 const MAX_UINT128 = ethers.BigNumber.from(2).pow(128).sub(1);
@@ -79,6 +87,7 @@ async function fetchJson(url, { attempts = CONFIG.loading.retryCount, timeout = 
 }
 
 let providerPromise;
+const portfolioProviderPromises = new Map();
 
 export async function getReadProvider() {
   if (providerPromise) return providerPromise;
@@ -99,6 +108,34 @@ export async function getReadProvider() {
     throw error;
   });
   return providerPromise;
+}
+
+async function getPortfolioProvider(networkKey) {
+  if (networkKey === "ethereum") return getReadProvider();
+  if (portfolioProviderPromises.has(networkKey)) return portfolioProviderPromises.get(networkKey);
+  const network = CONFIG.portfolio.networks[networkKey];
+  if (!network) throw new Error(`Unknown portfolio network ${networkKey}`);
+  const promise = (async () => {
+    let lastError;
+    for (const url of network.rpc) {
+      try {
+        const provider = new ethers.providers.StaticJsonRpcProvider(url, {
+          chainId: network.chainId,
+          name: network.key
+        });
+        await withTimeout(provider.getBlockNumber(), 6500, `${network.name} RPC`);
+        return provider;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error(`No ${network.name} RPC available`);
+  })().catch((error) => {
+    portfolioProviderPromises.delete(networkKey);
+    throw error;
+  });
+  portfolioProviderPromises.set(networkKey, promise);
+  return promise;
 }
 
 function rawAddress(entry) {
@@ -168,6 +205,128 @@ function fallbackUnclaimableState(decimals = 18, reason = "Ethereum RPC unavaila
     },
     warning: `UNCX unclaimable locks: ${reason}; using the verified block ${blockTag} fallback.`
   };
+}
+
+function normalizedUnicryptAllocation(row, decimals = 18) {
+  const remainingRaw = String(row.remainingRaw || "0");
+  const withdrawableRaw = String(row.withdrawableRaw || "0");
+  return {
+    owner: ethers.utils.getAddress(row.owner),
+    lockCount: Number(row.lockCount || 0),
+    remainingRaw,
+    remaining: normalizeRaw(remainingRaw, decimals),
+    withdrawableRaw,
+    withdrawable: normalizeRaw(withdrawableRaw, decimals),
+    endEmission: Number(row.endEmission || 0)
+  };
+}
+
+function fallbackUnicryptAllocationState(decimals = 18, reason = "Ethereum RPC unavailable") {
+  return {
+    allocations: UNICRYPT_ACTIVE_ALLOCATION_FALLBACKS.map((row) => normalizedUnicryptAllocation(row, decimals)),
+    blockTag: UNICRYPT_ACTIVE_FALLBACK_BLOCK,
+    verified: false,
+    source: "CULT Hub verified fallback",
+    warning: `UNCX allocation state: ${reason}; using the verified block ${UNICRYPT_ACTIVE_FALLBACK_BLOCK} fallback.`
+  };
+}
+
+async function readUnicryptAllocationState(provider, blockTag, decimals = 18) {
+  if (!provider || !Number.isInteger(blockTag)) return fallbackUnicryptAllocationState(decimals);
+  try {
+    const vesting = new ethers.Contract(CONFIG.protocol.uncxVesting, UNCX_VESTING_ABI, provider);
+    const vestingInterface = new ethers.utils.Interface(UNCX_VESTING_ABI);
+    const multicall = new ethers.Contract(CONFIG.protocol.multicall3, MULTICALL3_ABI, provider);
+    const lengthValue = await withTimeout(
+      vesting.getTokenLocksLength(CONFIG.tokens.cult.address, { blockTag }),
+      Math.max(CONFIG.loading.requestTimeoutMs, 15000),
+      "UNCX lock count"
+    );
+    const lockCount = Number(lengthValue.toString());
+    if (!Number.isInteger(lockCount) || lockCount < 1 || lockCount > 512) {
+      throw new Error(`unexpected CULT lock count ${lockCount}`);
+    }
+
+    const idCalls = Array.from({ length: lockCount }, (_, index) => ({
+      target: CONFIG.protocol.uncxVesting,
+      callData: vestingInterface.encodeFunctionData("getTokenLockIDAtIndex", [CONFIG.tokens.cult.address, index])
+    }));
+    const idResults = await withTimeout(
+      multicall.callStatic.tryAggregate(false, idCalls, { blockTag }),
+      Math.max(CONFIG.loading.requestTimeoutMs, 20000),
+      "UNCX lock identifiers"
+    );
+    const lockIds = idResults.map((result) => {
+      const success = Boolean(result?.success ?? result?.[0]);
+      const returnData = result?.returnData ?? result?.[1];
+      if (!success || !returnData || returnData === "0x") return null;
+      return vestingInterface.decodeFunctionResult("getTokenLockIDAtIndex", returnData)[0];
+    });
+    if (lockIds.some((lockId) => !lockId)) throw new Error("incomplete UNCX lock identifier batch");
+
+    const lockCalls = lockIds.flatMap((lockId) => ([
+      {
+        target: CONFIG.protocol.uncxVesting,
+        callData: vestingInterface.encodeFunctionData("getLock", [lockId])
+      },
+      {
+        target: CONFIG.protocol.uncxVesting,
+        callData: vestingInterface.encodeFunctionData("getWithdrawableTokens", [lockId])
+      }
+    ]));
+    const lockResults = await withTimeout(
+      multicall.callStatic.tryAggregate(false, lockCalls, { blockTag }),
+      Math.max(CONFIG.loading.requestTimeoutMs, 25000),
+      "UNCX lock state"
+    );
+    const byOwner = new Map();
+    lockIds.forEach((lockId, index) => {
+      const lockResult = lockResults[index * 2];
+      const withdrawableResult = lockResults[index * 2 + 1];
+      const lockSuccess = Boolean(lockResult?.success ?? lockResult?.[0]);
+      const withdrawableSuccess = Boolean(withdrawableResult?.success ?? withdrawableResult?.[0]);
+      if (!lockSuccess || !withdrawableSuccess) throw new Error("incomplete UNCX lock state batch");
+      const lockData = vestingInterface.decodeFunctionResult("getLock", lockResult.returnData ?? lockResult[1]);
+      const withdrawable = vestingInterface.decodeFunctionResult(
+        "getWithdrawableTokens",
+        withdrawableResult.returnData ?? withdrawableResult[1]
+      )[0];
+      const token = String(lockData.token ?? lockData[1]).toLowerCase();
+      if (token !== CONFIG.tokens.cult.address.toLowerCase()) return;
+      const deposited = ethers.BigNumber.from(lockData.tokensDeposited ?? lockData[2]);
+      const withdrawn = ethers.BigNumber.from(lockData.tokensWithdrawn ?? lockData[3]);
+      const remaining = deposited.sub(withdrawn);
+      if (!remaining.gt(0)) return;
+      const owner = ethers.utils.getAddress(lockData.owner ?? lockData[8]);
+      const ownerKey = owner.toLowerCase();
+      const current = byOwner.get(ownerKey) || {
+        owner,
+        lockCount: 0,
+        remainingRaw: ZERO,
+        withdrawableRaw: ZERO,
+        endEmission: 0
+      };
+      current.lockCount += 1;
+      current.remainingRaw = current.remainingRaw.add(remaining);
+      current.withdrawableRaw = current.withdrawableRaw.add(withdrawable);
+      current.endEmission = Math.max(current.endEmission, Number((lockData.endEmission ?? lockData[7]).toString()));
+      byOwner.set(ownerKey, current);
+    });
+
+    return {
+      allocations: [...byOwner.values()].map((row) => normalizedUnicryptAllocation({
+        ...row,
+        remainingRaw: row.remainingRaw.toString(),
+        withdrawableRaw: row.withdrawableRaw.toString()
+      }, decimals)),
+      blockTag,
+      verified: true,
+      source: "Ethereum · UNCX live lock state",
+      warning: null
+    };
+  } catch (error) {
+    return fallbackUnicryptAllocationState(decimals, error?.message || "live verification failed");
+  }
 }
 
 async function readUnclaimableState(provider, blockTag, decimals = 18) {
@@ -593,13 +752,21 @@ async function readGovernanceState(provider, dcultRows, blockTag, onProgress) {
 }
 
 async function fetchMarketPrices() {
-  const ids = [CONFIG.tokens.cult.coingeckoId, CONFIG.tokens.weth.coingeckoId, CONFIG.tokens.ena.coingeckoId].join(",");
+  const ids = [
+    CONFIG.tokens.cult.coingeckoId,
+    CONFIG.tokens.weth.coingeckoId,
+    CONFIG.tokens.ena.coingeckoId,
+    CONFIG.portfolio.idriss.coingeckoId,
+    "matic-network"
+  ].join(",");
   const payload = await fetchJson(`https://api.coingecko.com/api/v3/simple/price?ids=${ids}&vs_currencies=usd,eth`, { attempts: 2 });
   return {
     ethUsd: Number(payload[CONFIG.tokens.weth.coingeckoId]?.usd || 0),
     cultUsdIndexed: Number(payload[CONFIG.tokens.cult.coingeckoId]?.usd || 0),
     cultEthIndexed: Number(payload[CONFIG.tokens.cult.coingeckoId]?.eth || 0),
     enaUsd: Number(payload[CONFIG.tokens.ena.coingeckoId]?.usd || 0),
+    idrissUsd: Number(payload[CONFIG.portfolio.idriss.coingeckoId]?.usd || 0),
+    polUsd: Number(payload["matic-network"]?.usd || 0),
     source: "CoinGecko + CULT/WETH"
   };
 }
@@ -852,7 +1019,9 @@ async function fetchLmWallet(wallet, provider, market) {
     return [];
   });
   const [indexed, native, positions] = await Promise.all([indexedPromise, nativePromise, positionsPromise]);
-  const assets = [...indexed, ...(native ? [native] : []), ...positions].sort((a, b) => b.valueUsd - a.valueUsd);
+  const assets = [...indexed, ...(native ? [native] : []), ...positions]
+    .map((asset) => ({ chain: "ethereum", ...asset }))
+    .sort((a, b) => b.valueUsd - a.valueUsd);
   return {
     ...wallet,
     assets,
@@ -860,6 +1029,378 @@ async function fetchLmWallet(wallet, provider, market) {
     pricedAssets: assets.filter((asset) => asset.priced).length,
     positionCount: positions.length,
     activePositionCount: positions.filter((position) => position.active).length
+  };
+}
+
+function portfolioTokenPrice(networkKey, address, indexedUsd, market) {
+  const lower = String(address || "").toLowerCase();
+  if (networkKey === "ethereum") {
+    if (lower === CONFIG.tokens.cult.address.toLowerCase() || lower === CONFIG.tokens.dcult.address.toLowerCase()) return market.cultUsd || 0;
+    if (lower === CONFIG.tokens.weth.address.toLowerCase()) return market.ethUsd || 0;
+    if (lower === CONFIG.tokens.ena.address.toLowerCase()) return market.enaUsd || indexedUsd || 0;
+  }
+  if (networkKey === "base" && lower === CONFIG.portfolio.idriss.baseAddress.toLowerCase()) {
+    return market.idrissUsd || indexedUsd || 0;
+  }
+  if (networkKey === "polygon" && lower === CONFIG.portfolio.legacyRvlt.polygonAddress.toLowerCase()) {
+    return market.legacyRvltUsd || indexedUsd || 0;
+  }
+  return indexedUsd || 0;
+}
+
+function isKnownPortfolioToken(networkKey, address) {
+  const lower = String(address || "").toLowerCase();
+  const referenceKey = `${networkKey}:${lower}`;
+  const curatedProposalAsset = CONFIG.portfolio.references.some((reference) => (
+    (reference.assetRefs || []).some((assetRef) => String(assetRef).toLowerCase() === referenceKey)
+  ));
+  if (curatedProposalAsset) return true;
+  return (networkKey === "ethereum" && [
+    CONFIG.tokens.cult.address,
+    CONFIG.tokens.dcult.address,
+    CONFIG.tokens.weth.address,
+    CONFIG.tokens.ena.address
+  ].some((candidate) => candidate.toLowerCase() === lower))
+    || (networkKey === "base" && lower === CONFIG.portfolio.idriss.baseAddress.toLowerCase())
+    || (networkKey === "polygon" && lower === CONFIG.portfolio.legacyRvlt.polygonAddress.toLowerCase());
+}
+
+function indexedPortfolioAsset(entry, networkKey, sourceAddress, market) {
+  const token = entry?.token || {};
+  const address = String(token.address_hash || "");
+  if (!ethers.utils.isAddress(address) || (token.type || "ERC-20") !== "ERC-20") return null;
+  const decimals = Number(token.decimals || 0);
+  const amount = normalizeRaw(entry.value, decimals);
+  if (!(amount > 0)) return null;
+  const unitUsd = portfolioTokenPrice(networkKey, address, Number(token.exchange_rate || 0), market);
+  const valueUsd = unitUsd > 0 ? amount * unitUsd : 0;
+  const known = isKnownPortfolioToken(networkKey, address);
+  const reputation = String(token.reputation || "unknown").toLowerCase();
+  if (!known && (reputation === "scam" || reputation === "suspicious")) return null;
+  if (!known && (!(valueUsd >= 0.01) || !Number.isFinite(valueUsd))) return null;
+  return {
+    id: `erc20:${networkKey}:${address.toLowerCase()}`,
+    chain: networkKey,
+    sourceAddress,
+    address: ethers.utils.getAddress(address),
+    name: token.name || token.symbol || shortAddress(address),
+    symbol: token.symbol || token.name || "Token",
+    type: "ERC-20",
+    amount,
+    valueUsd,
+    unitUsd,
+    priced: unitUsd > 0,
+    reputation
+  };
+}
+
+async function fetchLegacyRvltPrice(market) {
+  try {
+    const provider = await getPortfolioProvider("polygon");
+    const pair = new ethers.Contract(CONFIG.portfolio.legacyRvlt.pair, UNISWAP_V2_PAIR_ABI, provider);
+    const [token0, token1, reserves] = await Promise.all([
+      withTimeout(pair.token0(), 7000, "Legacy RVLT pool token0"),
+      withTimeout(pair.token1(), 7000, "Legacy RVLT pool token1"),
+      withTimeout(pair.getReserves(), 7000, "Legacy RVLT pool reserves")
+    ]);
+    const legacy = CONFIG.portfolio.legacyRvlt.polygonAddress.toLowerCase();
+    const quote = CONFIG.portfolio.legacyRvlt.quote.toLowerCase();
+    const first = token0.toLowerCase();
+    const second = token1.toLowerCase();
+    if (!((first === legacy && second === quote) || (first === quote && second === legacy))) {
+      throw new Error("Legacy RVLT pool token pair changed");
+    }
+    const legacyRaw = first === legacy ? reserves.reserve0 : reserves.reserve1;
+    const quoteRaw = first === quote ? reserves.reserve0 : reserves.reserve1;
+    const legacyAmount = normalizeRaw(legacyRaw.toString(), 18);
+    const quoteAmount = normalizeRaw(quoteRaw.toString(), 18);
+    return legacyAmount > 0 && market.ethUsd > 0
+      ? quoteAmount / legacyAmount * market.ethUsd
+      : 0;
+  } catch (error) {
+    console.warn("Legacy RVLT price unavailable", error);
+    return 0;
+  }
+}
+
+async function fetchLegacyRvltAsset(source, market) {
+  if (source.network !== "polygon") return null;
+  const provider = await getPortfolioProvider("polygon");
+  const token = new ethers.Contract(CONFIG.portfolio.legacyRvlt.polygonAddress, ERC20_ABI, provider);
+  const raw = await withTimeout(token.balanceOf(source.address), 7000, "Legacy RVLT balance");
+  const amount = normalizeRaw(raw.toString(), 18);
+  if (!(amount > 0)) return null;
+  const unitUsd = market.legacyRvltUsd || 0;
+  return {
+    id: `erc20:polygon:${CONFIG.portfolio.legacyRvlt.polygonAddress.toLowerCase()}`,
+    chain: "polygon",
+    sourceAddress: source.address,
+    address: ethers.utils.getAddress(CONFIG.portfolio.legacyRvlt.polygonAddress),
+    name: "Revolt 2 Earn (Legacy)",
+    symbol: CONFIG.portfolio.legacyRvlt.symbol,
+    type: "ERC-20",
+    amount,
+    valueUsd: unitUsd > 0 ? amount * unitUsd : 0,
+    unitUsd,
+    priced: unitUsd > 0,
+    reputation: "ok"
+  };
+}
+
+async function fetchPortfolioSource(source, market) {
+  const network = CONFIG.portfolio.networks[source.network];
+  if (!network) throw new Error(`Unknown network ${source.network}`);
+  const tokenUrl = `${network.blockscout}/api/v2/addresses/${source.address}/token-balances`;
+  const addressUrl = `${network.blockscout}/api/v2/addresses/${source.address}`;
+  const [tokensResult, addressResult, legacyResult] = await Promise.allSettled([
+    fetchJson(tokenUrl, { attempts: 1, timeout: 8500 }),
+    fetchJson(addressUrl, { attempts: 1, timeout: 8500 }),
+    fetchLegacyRvltAsset(source, market)
+  ]);
+  const errors = [];
+  if (tokensResult.status === "rejected") errors.push("token index");
+  if (addressResult.status === "rejected") errors.push("native balance");
+  if (tokensResult.status === "rejected" && addressResult.status === "rejected") {
+    throw new Error(`${network.name} balances unavailable for ${shortAddress(source.address)}`);
+  }
+  const indexed = tokensResult.status === "fulfilled" && Array.isArray(tokensResult.value)
+    ? tokensResult.value.map((entry) => indexedPortfolioAsset(entry, source.network, source.address, market)).filter(Boolean)
+    : [];
+  const nativeRaw = addressResult.status === "fulfilled" ? addressResult.value?.coin_balance : null;
+  const nativeAmount = nativeRaw == null ? 0 : normalizeRaw(nativeRaw, 18);
+  const nativeUnitUsd = Number(market[network.nativePriceKey] || 0);
+  const nativeValueUsd = nativeAmount * nativeUnitUsd;
+  const native = nativeAmount > 0 && (nativeValueUsd >= 0.01 || nativeUnitUsd <= 0)
+    ? {
+      id: `native:${source.network}`,
+      chain: source.network,
+      sourceAddress: source.address,
+      address: null,
+      name: network.nativeSymbol,
+      symbol: network.nativeSymbol,
+      type: "Native",
+      amount: nativeAmount,
+      valueUsd: nativeValueUsd,
+      unitUsd: nativeUnitUsd,
+      priced: nativeUnitUsd > 0
+    }
+    : null;
+  const legacy = legacyResult.status === "fulfilled" ? legacyResult.value : null;
+  if (legacyResult.status === "rejected") errors.push("legacy RVLT");
+  const unique = new Map();
+  [...indexed, ...(native ? [native] : []), ...(legacy ? [legacy] : [])].forEach((asset) => {
+    const current = unique.get(asset.id);
+    if (!current || Number(asset.valueUsd || 0) >= Number(current.valueUsd || 0)) unique.set(asset.id, asset);
+  });
+  return {
+    ...source,
+    networkName: network.name,
+    explorerUrl: `${network.explorer}${source.address}`,
+    assets: [...unique.values()],
+    complete: errors.length === 0,
+    errors
+  };
+}
+
+function aggregatePortfolioAssets(assets) {
+  const merged = new Map();
+  assets.forEach((asset) => {
+    const isPosition = String(asset.type || "").includes("LP");
+    const key = isPosition
+      ? `${asset.chain || "ethereum"}:${asset.id}`
+      : `${asset.chain || "ethereum"}:${asset.address?.toLowerCase?.() || asset.id}`;
+    const current = merged.get(key);
+    if (!current) {
+      merged.set(key, {
+        ...asset,
+        sourceAddresses: [asset.sourceAddress].filter(Boolean)
+      });
+      return;
+    }
+    current.amount += Number(asset.amount || 0);
+    current.valueUsd += Number(asset.valueUsd || 0);
+    current.priced = current.priced || asset.priced;
+    if (asset.sourceAddress && !current.sourceAddresses.includes(asset.sourceAddress)) current.sourceAddresses.push(asset.sourceAddress);
+  });
+  return [...merged.values()].sort((first, second) => Number(second.valueUsd || 0) - Number(first.valueUsd || 0));
+}
+
+async function fetchSablierPosition(reference, directAssets, market) {
+  const configured = reference.sablier;
+  if (!configured) return null;
+  const directAmount = directAssets
+    .filter((asset) => asset.chain === configured.network
+      && String(asset.address || "").toLowerCase() === configured.asset.toLowerCase())
+    .reduce((sum, asset) => sum + Number(asset.amount || 0), 0);
+  let remaining = Number(configured.fallbackRemaining || Math.max(0, configured.fallbackTotal - directAmount));
+  let deposited = Number(configured.fallbackTotal || directAmount + remaining);
+  let withdrawn = Math.max(0, deposited - remaining);
+  let refunded = 0;
+  let verified = false;
+  let warning = null;
+  try {
+    const provider = await getPortfolioProvider(configured.network);
+    const stream = new ethers.Contract(configured.contract, SABLIER_LOCKUP_ABI, provider);
+    const [depositedRaw, withdrawnRaw, refundedRaw, recipient, asset] = await Promise.all([
+      withTimeout(stream.getDepositedAmount(configured.streamId), 7000, "Sablier deposited amount"),
+      withTimeout(stream.getWithdrawnAmount(configured.streamId), 7000, "Sablier withdrawn amount"),
+      withTimeout(stream.getRefundedAmount(configured.streamId), 7000, "Sablier refunded amount"),
+      withTimeout(stream.getRecipient(configured.streamId), 7000, "Sablier recipient"),
+      withTimeout(stream.getAsset(configured.streamId), 7000, "Sablier asset")
+    ]);
+    if (String(recipient).toLowerCase() !== configured.recipient.toLowerCase()) throw new Error("Sablier recipient changed");
+    if (String(asset).toLowerCase() !== configured.asset.toLowerCase()) throw new Error("Sablier asset changed");
+    const usedRaw = ethers.BigNumber.from(withdrawnRaw).add(refundedRaw);
+    if (usedRaw.gt(depositedRaw)) throw new Error("Sablier stream balance is inconsistent");
+    deposited = normalizeRaw(depositedRaw.toString(), configured.decimals);
+    withdrawn = normalizeRaw(withdrawnRaw.toString(), configured.decimals);
+    refunded = normalizeRaw(refundedRaw.toString(), configured.decimals);
+    remaining = normalizeRaw(ethers.BigNumber.from(depositedRaw).sub(usedRaw).toString(), configured.decimals);
+    verified = true;
+  } catch (error) {
+    warning = `Sablier ${configured.streamId}: ${error.message}; using the verified remaining allocation.`;
+  }
+  const directAsset = directAssets.find((asset) => (
+    asset.chain === configured.network
+    && String(asset.address || "").toLowerCase() === configured.asset.toLowerCase()
+  ));
+  const unitUsd = Number(directAsset?.unitUsd || market.idrissUsd || 0);
+  return {
+    asset: {
+      id: `sablier:${configured.network}:${configured.contract.toLowerCase()}:${configured.streamId}`,
+      chain: configured.network,
+      sourceAddress: configured.recipient,
+      address: ethers.utils.getAddress(configured.contract),
+      name: `Sablier Stream LT3-${configured.streamId}`,
+      symbol: configured.symbol,
+      type: "Vesting stream",
+      amount: remaining,
+      valueUsd: unitUsd > 0 ? remaining * unitUsd : 0,
+      unitUsd,
+      priced: unitUsd > 0,
+      streamId: configured.streamId,
+      streamUrl: configured.url,
+      deposited,
+      withdrawn,
+      refunded,
+      remaining,
+      directAmount,
+      verified
+    },
+    warning
+  };
+}
+
+function portfolioReferenceRow(definition, sources, extraAssets = [], warning = null) {
+  const allAssets = aggregatePortfolioAssets([
+    ...sources.flatMap((source) => source.assets || []),
+    ...extraAssets
+  ]);
+  const allowedAssetRefs = new Set(
+    (definition.assetRefs || []).map((assetRef) => String(assetRef).toLowerCase())
+  );
+  const assets = allowedAssetRefs.size
+    ? allAssets.filter((asset) => allowedAssetRefs.has(
+      `${asset.chain || "ethereum"}:${String(asset.address || "").toLowerCase()}`
+    ))
+    : allAssets;
+  const addresses = [...new Set(definition.sources.map((source) => ethers.utils.getAddress(source.address)))];
+  const networks = [...new Set(definition.sources.map((source) => source.network))];
+  const innerSupplyAssets = assets.filter((asset) => asset.chain === "ethereum" && [
+    CONFIG.tokens.cult.address,
+    CONFIG.tokens.dcult.address
+  ].some((address) => address.toLowerCase() === String(asset.address || "").toLowerCase()));
+  const innerCultAmount = innerSupplyAssets.reduce((sum, asset) => sum + Number(asset.amount || 0), 0);
+  const innerSupplyValueUsd = innerSupplyAssets.reduce((sum, asset) => sum + Number(asset.valueUsd || 0), 0);
+  const valueUsd = assets.reduce((sum, asset) => sum + Number(asset.valueUsd || 0), 0);
+  const firstSource = definition.sources[0];
+  const firstNetwork = CONFIG.portfolio.networks[firstSource.network];
+  const stream = assets.find((asset) => asset.type === "Vesting stream") || null;
+  return {
+    id: definition.id,
+    label: definition.label,
+    proposal: definition.proposal,
+    kind: definition.kind || "proposal",
+    sources,
+    addresses,
+    networks,
+    assets,
+    valueUsd,
+    externalValueUsd: Math.max(0, valueUsd - innerSupplyValueUsd),
+    innerSupplyValueUsd,
+    innerCultAmount,
+    pricedAssets: assets.filter((asset) => asset.priced).length,
+    unpricedAssets: assets.filter((asset) => !asset.priced).length,
+    complete: sources.every((source) => source.complete !== false) && !warning,
+    warning,
+    stream,
+    explorerUrl: `${firstNetwork.explorer}${firstSource.address}`
+  };
+}
+
+async function loadPortfolioReferences(lmWallets, ethereumProvider, market) {
+  const existingLm = new Map(lmWallets.map((wallet) => [wallet.address.toLowerCase(), wallet]));
+  // Multiple proposals can be held in the same wallet. Reuse the one live
+  // balance scan, then let each proposal keep only its explicitly assigned
+  // assets so neither RPC traffic nor proposal value is duplicated.
+  const sourceCache = new Map();
+  const cachedPortfolioSource = (source) => {
+    const key = `${source.network}:${source.address.toLowerCase()}`;
+    if (!sourceCache.has(key)) sourceCache.set(key, fetchPortfolioSource(source, market));
+    return sourceCache.get(key);
+  };
+  const settled = await Promise.all(CONFIG.portfolio.references.map(async (definition) => {
+    if (definition.kind === "liquidity-manager") {
+      const sourceResults = await Promise.allSettled(definition.sources.map(async (source) => {
+        const existing = existingLm.get(source.address.toLowerCase());
+        const wallet = existing || await fetchLmWallet({
+          address: source.address,
+          label: definition.label
+        }, ethereumProvider, market);
+        return {
+          ...source,
+          networkName: CONFIG.portfolio.networks.ethereum.name,
+          explorerUrl: `${CONFIG.portfolio.networks.ethereum.explorer}${source.address}`,
+          assets: wallet.assets.map((asset) => ({ ...asset, sourceAddress: source.address })),
+          complete: true,
+          errors: []
+        };
+      }));
+      const sources = sourceResults.flatMap((result, index) => result.status === "fulfilled"
+        ? [result.value]
+        : [{ ...definition.sources[index], assets: [], complete: false, errors: [result.reason.message] }]);
+      const sourceWarnings = sources.flatMap((source) => source.errors || []);
+      return portfolioReferenceRow(
+        definition,
+        sources,
+        [],
+        sourceWarnings.length ? sourceWarnings.join(" · ") : null
+      );
+    }
+
+    const sourceResults = await Promise.allSettled(
+      definition.sources.map((source) => cachedPortfolioSource(source))
+    );
+    const sources = sourceResults.flatMap((result, index) => result.status === "fulfilled"
+      ? [result.value]
+      : [{ ...definition.sources[index], assets: [], complete: false, errors: [result.reason.message] }]);
+    const sourceWarnings = sources.flatMap((source) => source.errors || []);
+    const directAssets = sources.flatMap((source) => source.assets || []);
+    const sablier = await fetchSablierPosition(definition, directAssets, market);
+    const warnings = [...sourceWarnings, ...(sablier?.warning ? [sablier.warning] : [])];
+    return portfolioReferenceRow(
+      definition,
+      sources,
+      sablier?.asset ? [sablier.asset] : [],
+      warnings.length ? warnings.join(" ") : null
+    );
+  }));
+  const references = settled.filter((reference) => Number(reference.valueUsd || 0) > 0);
+  return {
+    references,
+    valueUsd: references.reduce((sum, reference) => sum + Number(reference.valueUsd || 0), 0),
+    warnings: settled.flatMap((reference) => reference.warning ? [`${reference.label}: ${reference.warning}`] : []),
+    complete: settled.every((reference) => reference.complete)
   };
 }
 
@@ -929,7 +1470,7 @@ function upsertVerifiedVestingBalance(rows, token, unclaimableState) {
   ]);
 }
 
-function buildWalletRows(cultRows, dcultRows, market) {
+function buildWalletRows(cultRows, dcultRows, market, unicryptAllocationState) {
   const rows = new Map();
   const append = (kind, item) => {
     const key = item.address.toLowerCase();
@@ -958,14 +1499,26 @@ function buildWalletRows(cultRows, dcultRows, market) {
     ...CONFIG.protocol.burns,
     CONFIG.protocol.cultWethPair
   ].map((address) => address.toLowerCase()));
+  const allocationByOwner = new Map((unicryptAllocationState?.allocations || []).map((allocation) => (
+    [allocation.owner.toLowerCase(), allocation]
+  )));
+  const vestingContract = CONFIG.protocol.uncxVesting.toLowerCase();
   return [...rows.values()]
     .filter((row) => !specialAddresses.has(row.address.toLowerCase()))
-    .map((row) => ({
-      ...row,
-      unicrypt: UNICRYPT_SET.has(row.address.toLowerCase()),
-      category: row.cult > 0 && row.dcult > 0 ? "shared" : row.dcult > 0 ? "dcult" : "cult",
-      valueUsd: (row.cult + row.dcult) * market.cultUsd
-    }));
+    .map((row) => {
+      const addressKey = row.address.toLowerCase();
+      const unicryptAllocation = allocationByOwner.get(addressKey) || null;
+      return {
+        ...row,
+        // Historical receipt remains available as provenance; only the live
+        // allocation flag controls the visible and packed UNCX phase.
+        unicrypt: UNICRYPT_SET.has(addressKey),
+        unicryptActive: addressKey === vestingContract || Boolean(unicryptAllocation),
+        unicryptAllocation,
+        category: row.cult > 0 && row.dcult > 0 ? "shared" : row.dcult > 0 ? "dcult" : "cult",
+        valueUsd: (row.cult + row.dcult) * market.cultUsd
+      };
+    });
 }
 
 export async function loadUniverseData({ onProgress } = {}) {
@@ -978,7 +1531,7 @@ export async function loadUniverseData({ onProgress } = {}) {
   });
   const marketResult = await fetchMarketPrices().catch((error) => {
     warnings.push(`Prices: ${error.message}`);
-    return { ethUsd: 0, cultUsdIndexed: 0, cultEthIndexed: 0, enaUsd: 0, source: "unavailable" };
+    return { ethUsd: 0, cultUsdIndexed: 0, cultEthIndexed: 0, enaUsd: 0, idrissUsd: 0, polUsd: 0, source: "unavailable" };
   });
   const blockTag = providerResult ? Math.max(0, (await providerResult.getBlockNumber()) - 2) : undefined;
 
@@ -992,6 +1545,7 @@ export async function loadUniverseData({ onProgress } = {}) {
   if (cultInfoResult.status === "rejected") warnings.push(`CULT info: ${cultInfoResult.reason.message}`);
   if (dcultInfoResult.status === "rejected") warnings.push(`dCULT info: ${dcultInfoResult.reason.message}`);
   const uncxUnclaimablePromise = readUnclaimableState(providerResult, blockTag, cultInfo.decimals);
+  const uncxAllocationPromise = readUnicryptAllocationState(providerResult, blockTag, cultInfo.decimals);
 
   const holderProgress = ({ token, source, page, loaded, total }) => {
     const count = total > 0
@@ -1006,6 +1560,8 @@ export async function loadUniverseData({ onProgress } = {}) {
   ]);
   const uncxUnclaimable = await uncxUnclaimablePromise;
   if (uncxUnclaimable.warning) warnings.push(uncxUnclaimable.warning);
+  const uncxAllocations = await uncxAllocationPromise;
+  if (uncxAllocations.warning) warnings.push(uncxAllocations.warning);
   const emptyHolderFetch = (token) => ({
     rows: [],
     source: "unavailable",
@@ -1050,8 +1606,10 @@ export async function loadUniverseData({ onProgress } = {}) {
   const market = {
     ...marketResult,
     cultUsd,
-    cultEth: pool?.cultEth || marketResult.cultEthIndexed || (cultUsd > 0 && marketResult.ethUsd > 0 ? cultUsd / marketResult.ethUsd : 0)
+    cultEth: pool?.cultEth || marketResult.cultEthIndexed || (cultUsd > 0 && marketResult.ethUsd > 0 ? cultUsd / marketResult.ethUsd : 0),
+    legacyRvltUsd: 0
   };
+  market.legacyRvltUsd = await fetchLegacyRvltPrice(market);
 
   onProgress?.("Reading LM wallets and positions");
   const lmSettled = await Promise.allSettled(CONFIG.lmWallets.map((wallet) => fetchLmWallet(wallet, providerResult, market)));
@@ -1061,7 +1619,22 @@ export async function loadUniverseData({ onProgress } = {}) {
     return { ...CONFIG.lmWallets[index], assets: [], valueUsd: 0, pricedAssets: 0, positionCount: 0, activePositionCount: 0 };
   });
 
-  const wallets = buildWalletRows(cultRows, dcultRows, market);
+  onProgress?.("Reading external proposal and community references");
+  const portfolio = await loadPortfolioReferences(lmWallets, providerResult, market).catch((error) => ({
+    references: [],
+    valueUsd: 0,
+    warnings: [`Portfolio references: ${error.message}`],
+    complete: false
+  }));
+  warnings.push(...portfolio.warnings);
+
+  const claimableUnicryptAllocations = uncxAllocations.allocations.filter((allocation) => (
+    !UNCLAIMABLE_UNCX_OWNER_SET.has(allocation.owner.toLowerCase())
+  ));
+  const wallets = buildWalletRows(cultRows, dcultRows, market, {
+    ...uncxAllocations,
+    allocations: claimableUnicryptAllocations
+  });
   const specials = specialBalanceRows(cultRows, dcultRows).map((row) => ({
     ...row,
     valueUsd: (row.cult + row.dcult) * market.cultUsd
@@ -1077,7 +1650,9 @@ export async function loadUniverseData({ onProgress } = {}) {
   const unicryptUnclaimableCult = uncxUnclaimable.unclaimableSupply;
   const inactiveCult = directBurnedCult + unicryptUnclaimableCult;
   const activeCult = Math.max(0, totalCult - inactiveCult);
-  const unicryptWallets = wallets.filter((wallet) => wallet.unicrypt && wallet.cult > 0);
+  const unicryptWallets = wallets.filter((wallet) => (
+    wallet.unicryptActive && (wallet.cult > 0 || wallet.dcult > 0)
+  ));
 
   return {
     loadedAt: new Date(),
@@ -1117,10 +1692,16 @@ export async function loadUniverseData({ onProgress } = {}) {
       wallets: lmWallets,
       valueUsd: lmWallets.reduce((sum, wallet) => sum + wallet.valueUsd, 0)
     },
+    portfolio,
     unicrypt: {
       wallets: unicryptWallets,
       valueUsd: unicryptWallets.reduce((sum, wallet) => sum + wallet.valueUsd, 0),
-      curatedCount: UNICRYPT_WALLETS.length,
+      curatedCount: claimableUnicryptAllocations.length,
+      activeAllocationCount: claimableUnicryptAllocations.length,
+      allocationBlockTag: uncxAllocations.blockTag,
+      allocationVerified: uncxAllocations.verified,
+      allocationSource: uncxAllocations.source,
+      allocations: claimableUnicryptAllocations,
       vestingContract: uncxUnclaimable.vestingContract,
       custodyAddress: uncxUnclaimable.vestingContract,
       vestingBalance: uncxUnclaimable.vestingBalance,
@@ -1171,7 +1752,7 @@ export function fallbackUniverseData() {
     blockTag: null,
     providerAvailable: false,
     warnings: ["Live data is currently unavailable", uncxUnclaimable.warning],
-    market: { ethUsd: 0, cultUsd: 0, cultEth: 0, enaUsd: 0, source: "Fallback model" },
+    market: { ethUsd: 0, cultUsd: 0, cultEth: 0, enaUsd: 0, idrissUsd: 0, polUsd: 0, legacyRvltUsd: 0, source: "Fallback model" },
     tokens: {
       cult: { ...CONFIG.tokens.cult, decimals: 18, totalSupply: 0, activeSupply: 0, burnedSupply: 0, directBurnedSupply: 0, unicryptUnclaimableSupply: 0, inactiveSupply: 0, valueUsd: 0, holderCount: 0, loadedHolders: 0, holderSource: "unavailable", holderPagesComplete: false },
       dcult: { ...CONFIG.tokens.dcult, decimals: 18, totalSupply: 0, backingCult: 0, backingCultRaw: "0", valueUsd: 0, holderCount: 0, loadedHolders: 0, holderSource: "unavailable", holderPagesComplete: false }
@@ -1183,6 +1764,7 @@ export function fallbackUniverseData() {
     ],
     pool: { address: CONFIG.protocol.cultWethPair, label: "CULT / WETH Uniswap V2", cultAmount: 0, wethAmount: 0, valueUsd: 0 },
     lm: { wallets: CONFIG.lmWallets.map((wallet) => ({ ...wallet, assets: [], valueUsd: 0, pricedAssets: 0, positionCount: 0, activePositionCount: 0 })), valueUsd: 0 },
+    portfolio: { references: [], valueUsd: 0, warnings: [], complete: false },
     unicrypt: {
       wallets: [],
       valueUsd: 0,
