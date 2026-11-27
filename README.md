@@ -1,75 +1,45 @@
 # CULT Space
 
-An interactive 3D map of the complete CULT maximum supply and its on-chain distribution.
+An interactive 3D map of CULT, dCULT-backed holdings, zkFOL and community assets.
 
 [Open CULT Space](https://wearecultdao.github.io/space/)
 
-## CULT Max Supply
-
-The current space represents exactly **6,666,666,666,666 CULT**. Every unit appears once across liquid CULT, dCULT-backed holdings, inactive burn mass, Unicrypt allocations, Treasury and the CULT/WETH liquidity pool.
-
-- Red CULT and cyan dCULT form compact, connected and non-mixing phases.
-- The dCULT contract balance is not duplicated. It is replaced by the underlying cyan holder distribution and its backing reserve.
-- Direct burn balances and two fully vested but unclaimable UNCX allocations form one volume-accurate inactive mass.
-- Burn Wallet 02 and both unclaimable UNCX allocations remain individually visible and selectable inside that mass without adding duplicate volume.
-- Total Burn, the CULT Pool and WETH share one axis and touch at exact points. WETH remains outside the CULT supply shell.
-- Treasury sits on the outer red/cyan seam and touches both phases.
-- The claimable UNCX custody remainder is replaced by one volume-accurate bubble per active beneficiary claim. Their exact sum equals the removed custody balance, while fully withdrawn historical recipients remain in their ordinary CULT or dCULT phase.
-- The complete supply geometry remains fixed when categories or individual wallets are selected.
-
 ## Explore
 
-- **All** restores every category to full colour.
-- **X-Ray** reveals the internal structure through transparency.
-- CULT, dCULT, Unicrypt, Burn, Treasury and WETH can be focused directly from the legend.
-- Portfolio focuses the external, value-scaled proposal and community reference bubbles.
-- Enter any loaded EVM wallet address to highlight its existing sphere or aggregate reference and bring it into view.
-- Guardian, eligible and voting-ready filters highlight matching wallets without regrouping or repacking them.
-- Pre-appointed Guardian and Dev Allocation filters use the curated CULT Hub address sets and highlight only wallets still represented by a current CULT or dCULT balance.
-- Selecting a wallet highlights it while dimming the remaining supply. Selecting empty space, selecting it again, closing the detail panel or pressing Escape restores the previous overview.
-- Selecting WETH or the CULT Pool keeps the touching pair visible together.
-- With an external investment selected, the left and right arrow keys move through the proposal bubbles around the ring.
-- Drag to orbit, Shift-drag to spin the complete packed model around the viewing axis and scroll to zoom.
-- Unless reduced motion is enabled, the camera moves slowly around the supply.
+- **Red:** direct CULT holdings.
+- **Cyan:** CULT backing dCULT holders.
+- **Violet:** zkFOL holdings.
+- **Grey:** burn and unclaimable allocations.
+- **Yellow:** CULT Treasury.
+- **Green:** external proposal and community asset references.
+- **Orange:** migration outflows and the separate team LP-tax recipient.
 
-## Geometry
+Search for a loaded wallet address, select a sphere to inspect its balances, or use the category and Guardian/allocation filters. **All** restores full colour; **X-Ray** reveals the internal structure.
 
-Wallet spheres are scaled by token volume and packed largest-first. Shell size, contact count and compactness take priority; a gentle Brazil-nut preference lets larger wallets move slightly outward only when equivalent placements remain available, while small wallets fill internal gaps.
+Drag to orbit, Shift-drag to rotate the model around the viewing axis, and scroll to zoom. Left/right arrow keys move through external investments or the selected Burn aggregate and its components. Escape clears the selection.
 
-The immutable supply shell keeps a fixed centre. Total Burn and the CULT Pool are antipodal shell landmarks, and the red/cyan packing equator passes through their contact point. The Pool never enlarges the supply shell, and no wallet is moved after packing is complete.
+## CULT × zkFOL
 
-## External value references
+The CULT ledger accounts for a maximum supply of **6,666,666,666,666 CULT**. dCULT backing is represented by its holders rather than counted twice. Direct burn balances and unclaimable UNCX allocations form an inactive aggregate with a selectable breakdown.
 
-Proposal and community positions sit outside the immutable CULT supply shell. Each proposal or operating unit is represented by one aggregate bubble, even when its assets are spread over several wallets or networks. Bubble volume follows the position's live USD value using the same value-to-volume scale as the external WETH reserve.
+CULT and zkFOL have separate supply spheres, overview panels and legends. When both prices are available, bubble volumes share a common USD scale. Each overview values its token supply at the current market price; this is distinct from the WETH reserves held in its pool.
 
-The reference bubbles are ordered by value in one shared orbit in the equator plane through the Burn–Pool contact, with a clear gap outside the supply shell. The orbit itself has no visible guide line. The formation moves slowly with a minimal axial drift, while the inner supply packing remains completely static.
+Ordinary wallets holding both assets appear once in the overlap, coloured by their highest-value holding. The migration contract and migration recipient retain separate token bubbles. Their CULT balances remain in the CULT ledger and do not enlarge the violet envelope or increase the zkFOL overview value. The deployer's direct CULT test balance is explicitly excluded from the map.
 
-The current reference layer covers the Proposals 186/187 ENA LM, XEN Proposal 161, Pepecoin Proposal 177, IDRISS Proposal 90, cultgaslessrefund.eth, Pot of Gold Proposal 79, Unused CULT Proposal 176, SPECTRE Proposal 184, BONE Proposal 126 and Common Wealth Proposal 183. Proposal assets can share one custody wallet while remaining separate value references. IDRISS combines the direct Safe balance with the remaining Sablier stream allocation. CULT and dCULT balances in these addresses stay in their original inner supply spheres; their outer appearance is explicitly a non-additive reference.
+Every loaded positive holder remains represented, including dust. Missing holder data is shown as unindexed supply rather than invented wallets.
+
+## Community assets and outflows
+
+External investment bubbles combine the configured assets for each proposal, including positions spread across wallets or networks. CULT already represented inside its supply remains a non-additive reference outside it.
+
+The detached migration-outflow sphere represents cumulative realised ETH, WETH and stablecoin payments to third parties. Internal transfers, swaps, LP deposits and gas are excluded. Attribution follows migration-derived proceeds, treating unrelated funding as spent first when balances mix. Small markers identify the first external recipient addresses; forwarding onward does not add to the total. Connection widths follow each route's relative value.
+
+Outflow valuation uses cumulative token quantities at current prices. It is a historical reference, separate from both token supply spheres and from current recipient balances.
+
+The **Team · 4% LP tax recipient** wallet is shown separately in orange, with a curved connection identifying the zkFOL/WETH pool as its tax source. Its current wallet assets do not increase the zkFOL overview value. This source connection does not assert a cumulative tax amount.
 
 ## Data
 
-Complete CULT and dCULT holder lists are loaded from Blockscout. Protocol identities, the complete UNCX lock state and a bounded sample of the largest holders are additionally checked on-chain through Multicall3 when a public Ethereum RPC is available.
+Balances, holder lists and transaction history use public Blockscout, Routescan and Ethereum RPC endpoints. Prices use CoinGecko, pool reserves and DEX Screener. Community references also include configured assets on Base and Polygon and the IDRISS Sablier allocation.
 
-The two unclaimable UNCX locks and their custody balance are read at the same finalized Ethereum block. Verified immutable lock amounts remain available as a fallback. Public market data is used only for optional valuation display and does not affect supply geometry.
-
-External references read priced assets and native balances from Ethereum, Base and Polygon. The IDRISS vesting remainder is checked directly against Sablier's Base contract; the last verified allocation is used only when that read is temporarily unavailable.
-
-## Run locally
-
-Serve the directory over HTTP:
-
-```bash
-python3 -m http.server 8003
-```
-
-Open [http://localhost:8003/](http://localhost:8003/). Do not open the page through `file://`.
-
-## Verify
-
-```bash
-node check.mjs
-node supply-packing.test.mjs
-PACKING_STRESS=22100 node supply-packing.test.mjs
-```
-
-Public Blockscout, CoinGecko and Ethereum RPC endpoints can rate-limit or become temporarily unavailable. When complete live data cannot be verified, the interface reports a partial state instead of presenting incomplete results as complete.
+The status indicator reports incomplete data, unavailable prices and source warnings. Public endpoints can rate-limit or become temporarily unavailable; partial data is identified explicitly. No wallet connection is required to explore the map.

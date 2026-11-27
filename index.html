@@ -4,12 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://eth.blockscout.com https://base.blockscout.com https://polygon.blockscout.com https://api.coingecko.com https://ethereum.publicnode.com https://cloudflare-eth.com https://eth.drpc.org https://1rpc.io https://mainnet.base.org https://base.publicnode.com https://polygon-bor-rpc.publicnode.com https://polygon-rpc.com; object-src 'none'; base-uri 'self'">
-  <title>CULT Max Supply</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://eth.blockscout.com https://base.blockscout.com https://polygon.blockscout.com https://api.routescan.io https://api.coingecko.com https://api.dexscreener.com https://ethereum.publicnode.com https://cloudflare-eth.com https://eth.drpc.org https://1rpc.io https://mainnet.base.org https://base.publicnode.com https://polygon-bor-rpc.publicnode.com https://polygon-rpc.com; object-src 'none'; base-uri 'self'">
+  <title>CULT Space · V3 · CULT × zkFOL</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Ccircle%20cx%3D%2212%22%20cy%3D%2216%22%20r%3D%2211%22%20fill%3D%22%23ff5252%22%2F%3E%3Ccircle%20cx%3D%2223%22%20cy%3D%2216%22%20r%3D%228%22%20fill%3D%22%23a28aff%22%2F%3E%3C%2Fsvg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=20260829-burn-arrows-total">
+  <link rel="stylesheet" href="styles.css?v=20261127-v3-curved-flows">
   <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
   <script type="importmap">
     {
@@ -22,13 +23,14 @@
 </head>
 <body>
   <main id="universe-app">
-    <canvas id="universe-canvas" role="img" aria-label="Interactive spatial map of the CULT maximum supply"></canvas>
+    <canvas id="universe-canvas" role="img" aria-label="Interactive spatial map of CULT and zkFOL, connected by migration and shared holders" tabindex="0"></canvas>
     <div class="ambient-grid" aria-hidden="true"></div>
 
     <header class="topbar">
       <div class="brand">
-        <span class="brand-kicker">CULT DAO</span>
+        <span class="brand-kicker">CULT SPACE · V3</span>
         <h1>CULT Max Supply · <span id="brand-supply-total">6.666 T</span></h1>
+        <p class="zkfol-brand">zkFOL · <span id="zkfol-supply-total">Loading…</span></p>
       </div>
       <div class="topbar-actions">
         <form id="wallet-search" class="wallet-search" role="search" novalidate>
@@ -44,6 +46,7 @@
       </div>
     </header>
 
+    <div class="detail-dock">
     <aside id="detail-panel" class="detail-panel" aria-live="polite">
       <div class="detail-heading">
         <span id="detail-kicker">SYSTEM</span>
@@ -57,7 +60,19 @@
       </dl>
       <a id="detail-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open on Etherscan ↗</a>
     </aside>
+    <aside id="zkfol-panel" class="detail-panel zkfol-panel" aria-live="polite">
+      <div class="detail-heading">
+        <span id="zkfol-kicker">MAXIMUM SUPPLY · V3</span>
+        <button id="zkfol-close" type="button" aria-label="Close zkFOL selection">×</button>
+      </div>
+      <h2 id="zkfol-title">zkFOL</h2>
+      <p id="zkfol-description">Token, holders, migration and the zkFOL/WETH pool.</p>
+      <dl id="zkfol-metrics" class="detail-metrics"></dl>
+      <a id="zkfol-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open source ↗</a>
+    </aside>
+    </div>
 
+    <div class="legend-stack">
     <section class="legend" aria-label="Legend">
       <button id="show-all" type="button" aria-label="Show all categories in full color" aria-pressed="true"><i class="legend-all"></i>All</button>
       <button id="show-xray" type="button" aria-label="Show all categories transparently" aria-pressed="false"><i class="legend-xray"></i>X-Ray</button>
@@ -74,6 +89,15 @@
       <button type="button" data-focus-group="ready" data-governance-filter="ready" aria-label="Focus voting-ready wallets" aria-pressed="false" disabled><i class="legend-ready"></i>Ready</button>
       <button type="button" data-focus-group="devAllocation" data-curated-filter="devAllocation" aria-label="Focus Dev Allocation wallets still represented in the supply" aria-pressed="false" disabled><i class="legend-dev-allocation"></i>Dev Allocation</button>
     </section>
+    <section class="legend zkfol-legend" aria-label="zkFOL legend">
+      <button type="button" data-focus-group="zkfol" aria-label="Focus zkFOL space" aria-pressed="false"><i class="legend-zkfol"></i>zkFOL</button>
+      <button type="button" data-focus-group="migration" aria-label="Focus migration double bubble" aria-pressed="false"><i class="legend-migration"></i>Migration</button>
+      <button type="button" data-focus-group="team" aria-label="Focus team and role wallets" aria-pressed="false"><i class="legend-team"></i>Team / roles</button>
+      <button type="button" data-focus-group="outflow" aria-label="Focus cumulative external migration outflow" aria-pressed="false"><i class="legend-outflow"></i>Outflow</button>
+      <button type="button" data-focus-group="zkfol-burn" aria-label="Focus zkFOL burn wallets" aria-pressed="false"><i class="legend-burn"></i>Burn</button>
+      <button type="button" data-focus-group="zkfol-pool" aria-label="Focus zkFOL and WETH pool" aria-pressed="false"><i class="legend-weth"></i>WETH</button>
+    </section>
+    </div>
 
     <div class="bottom-tools">
       <p>Drag to orbit · Shift-drag to spin axis · Scroll to zoom · Select a sphere</p>
@@ -87,10 +111,12 @@
       <div class="loading-progress" role="status" aria-label="Loading">
         <i aria-hidden="true"></i>
       </div>
+      <p id="loading-message" class="loading-message" role="status" aria-live="polite">Connecting to data sources...</p>
+      <p id="loading-elapsed" class="loading-elapsed"></p>
     </section>
 
     <noscript>JavaScript must be enabled to use the interactive 3D map.</noscript>
   </main>
-  <script type="module" src="app.js?v=20260829-burn-arrows-total"></script>
+  <script type="module" src="app.js?v=20261127-v3-curved-flows"></script>
 </body>
 </html>

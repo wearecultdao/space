@@ -389,6 +389,14 @@ class MultiLevelSpatialHash {
   }
 }
 
+// Read-only collision queries for subsequent layout constraints. Reuse the
+// packer's multi-level index rather than scanning every holder per candidate.
+export function createSphereCollisionQuery(items, tolerance = 1e-8) {
+  const spatial = new MultiLevelSpatialHash(0);
+  for (const item of items) spatial.add({ radius:item.radius, position:{...item.position} });
+  return (position, radius) => spatial.collides(position, radius, tolerance);
+}
+
 function pairContactCandidates(first, second, radius, gap, samples, phase, secondGap = gap) {
   const axisVector = subtract(second.position, first.position);
   const axisLength = Math.sqrt(lengthSquared(axisVector));
@@ -638,6 +646,36 @@ function tightenEnclosure(placed, enclosure, settings, stats) {
   stats.enclosureTighteningImprovement = Math.max(0, enclosure.radius - tightened.radius);
   stats.enclosureTighteningCenterShift = distance(enclosure.center, tightened.center);
   return tightened;
+}
+
+// Reuse the packer's contraction policy for a finished, transformed layout.
+// Only the envelope changes; wallet positions and radii are read-only.
+export function tightenSphereEnclosure(items, enclosure, { iterations = DEFAULTS.enclosureTighteningIterations } = {}) {
+  if (!Array.isArray(items)) throw new TypeError("items must be a sphere array");
+  const placed = items.map((item, index) => {
+    const radius = finiteNumber(item.radius, `items[${index}].radius`);
+    if (radius < 0) throw new RangeError("sphere radius must not be negative");
+    return { index, radius, position: {
+      x: finiteNumber(item.position?.x, `items[${index}].position.x`),
+      y: finiteNumber(item.position?.y, `items[${index}].position.y`),
+      z: finiteNumber(item.position?.z, `items[${index}].position.z`)
+    } };
+  });
+  const center = {
+    x: finiteNumber(enclosure.center?.x, "enclosure.center.x"),
+    y: finiteNumber(enclosure.center?.y, "enclosure.center.y"),
+    z: finiteNumber(enclosure.center?.z, "enclosure.center.z")
+  };
+  const requestedRadius = finiteNumber(enclosure.radius, "enclosure.radius");
+  if (requestedRadius < 0) throw new RangeError("enclosure radius must not be negative");
+  const count = Math.floor(finiteNumber(iterations, "iterations"));
+  if (count < 0) throw new RangeError("iterations must not be negative");
+  const initial = { center, radius: Math.max(requestedRadius, measuredEnclosureAtCenter(placed, center).radius) };
+  const stats = {};
+  const result = tightenEnclosure(placed, initial, {
+    enclosureTightening: true, enclosureTighteningIterations: count
+  }, stats);
+  return { ...result, stats };
 }
 
 function selectIndices(total, count, seed, preferred = []) {
@@ -4031,6 +4069,7 @@ function packSpheresPass(items, options = {}) {
       if (!accepted) {
         const error = new Error(`Unable to place ${row.idKey} with a required tangent contact`);
         if (settings._fixedEnclosure) error.code = "FIXED_ENCLOSURE_TOO_SMALL";
+        else if (categoryMode) error.code = "CATEGORY_CONTACT_BLOCKED";
         throw error;
       }
     }
@@ -4381,6 +4420,10 @@ function packSpheresPass(items, options = {}) {
  * compactness buckets. Directional values first keep a phase in its assigned
  * half-space, then compare those buckets and finally distance to the shifted
  * equator. A neutral value compares compactness before equator distance.
+ * With `constraintFallback: true`, four exhausted fixed-shell attempts return
+ * the verified sizing layout instead. Sizes and identities remain unchanged;
+ * explicit shell/contact relationships are relaxed and reported in stats.
+ * An incompatible axis setup can use that fallback before replay starts.
  */
 export function packSpheres(items, options = {}) {
   if (Array.isArray(items) && items.length === 0) {
@@ -4421,27 +4464,31 @@ export function packSpheres(items, options = {}) {
     }))
     : [];
   let gravityPair = null;
+  let gravitySetupError = null;
   if (gravityInterfaceRequested || hemispherePreferenceRequested) {
     const oppositeEntries = sourceEntries.filter(({ source }) => (
       source?.requiredOppositeShellContactId != null
       && source.requiredOppositeShellContactId !== ""
     ));
     if (oppositeEntries.length !== 1) {
-      throw new RangeError(
+      gravitySetupError = new RangeError(
         "opposite-shell preferences require exactly one opposite-shell landmark"
       );
+    } else {
+      const opposite = oppositeEntries[0];
+      const anchorIdKey = String(opposite.source.requiredOppositeShellContactId);
+      const anchor = sourceEntries.find((entry) => entry.idKey === anchorIdKey);
+      if (!anchor
+        || anchor.source?.requiredShellContact !== true
+        || opposite.source?.requiredShellContact !== true) {
+        gravitySetupError = new RangeError(
+          "opposite-shell preferences require two fixed-shell landmarks"
+        );
+      } else {
+        gravityPair = { anchor, opposite };
+      }
     }
-    const opposite = oppositeEntries[0];
-    const anchorIdKey = String(opposite.source.requiredOppositeShellContactId);
-    const anchor = sourceEntries.find((entry) => entry.idKey === anchorIdKey);
-    if (!anchor
-      || anchor.source?.requiredShellContact !== true
-      || opposite.source?.requiredShellContact !== true) {
-      throw new RangeError(
-        "opposite-shell preferences require two fixed-shell landmarks"
-      );
-    }
-    gravityPair = { anchor, opposite };
+    if (gravitySetupError && options.constraintFallback !== true) throw gravitySetupError;
   }
   if ((!shellItems.length
       && !outerBiasedItems.length
@@ -4450,7 +4497,13 @@ export function packSpheres(items, options = {}) {
       && !gravityInterfaceRequested
       && !hemispherePreferenceRequested)
     || options._fixedEnclosure) {
-    return packSpheresPass(items, options);
+    try {
+      return packSpheresPass(items, options);
+    } catch (error) {
+      if (options._fixedEnclosure || options.constraintFallback !== true
+        || error?.code !== "CATEGORY_CONTACT_BLOCKED") throw error;
+      return recoverBlockedCategoryProbe(items, options, error);
+    }
   }
 
   // The sizing probe is quantitative only. Semantic constraints can be
@@ -4469,12 +4522,21 @@ export function packSpheres(items, options = {}) {
       }
       : item
   ));
-  const probe = packSpheresPass(probeItems, {
-    ...options,
-    recenter: false,
-    verify: false
-  });
+  let probe;
+  try {
+    probe = packSpheresPass(probeItems, {
+      ...options,
+      recenter: false,
+      verify: false
+    });
+  } catch (error) {
+    if (options.constraintFallback !== true || error?.code !== "CATEGORY_CONTACT_BLOCKED") throw error;
+    probe = quantitativeCategoryProbe(items, options, error);
+  }
   if (!probe.items.length) return probe;
+  if (gravitySetupError) {
+    return relaxedProbePacking(probe, items, options, { error: gravitySetupError, attempts: 0 });
+  }
 
   const firstProbeItem = probe.items[0];
   const firstSourceEntry = sourceEntries.find((entry) => (
@@ -4482,9 +4544,13 @@ export function packSpheres(items, options = {}) {
   ));
   const firstSource = firstSourceEntry?.source;
   if (gravityPair && gravityPair.anchor.idKey !== String(firstProbeItem.id)) {
-    throw new RangeError(
+    const error = new RangeError(
       "opposite-shell preferences require their anchor to be the largest packed sphere"
     );
+    if (options.constraintFallback === true) {
+      return relaxedProbePacking(probe, items, options, { error, attempts: 0 });
+    }
+    throw error;
   }
   const baseInitialPosition = subtract(firstProbeItem.position, probe.center);
   const categoryMode = options.categoryClustering === true || options.categoryClustering === "strong";
@@ -4514,9 +4580,13 @@ export function packSpheres(items, options = {}) {
       : Number(options.gap ?? 0);
     exactOppositeTangentRadius = anchorRadius + oppositeRadius + pairGap / 2;
     if (exactOppositeTangentRadius > probe.radius + constraintTolerance) {
-      throw new RangeError(
+      const error = new RangeError(
         `Opposite tangent landmarks require radius ${exactOppositeTangentRadius}, which would enlarge probe radius ${probe.radius}`
       );
+      if (options.constraintFallback === true) {
+        return relaxedProbePacking(probe, items, options, { error, attempts: 0, exactOppositeTangentRadius });
+      }
+      throw error;
     }
   }
 
@@ -4633,6 +4703,10 @@ export function packSpheres(items, options = {}) {
       result.stats.fixedShellAxisContactRadius = exactOppositeTangentRadius;
       result.stats.fixedShellAttempts = attempt + 1;
       result.stats.fixedShellRetryReasons = retryReasons;
+      if (probe.stats.sizingProbeRecovered) {
+        result.stats.sizingProbeRecovered = true;
+        result.stats.sizingProbeRecoveryReason = probe.stats.sizingProbeRecoveryReason;
+      }
       if (gravityPair) {
         if (gravityInterfaceRequested) {
           result.stats.gravityCenterAnchorId = gravityPair.anchor.idKey;
@@ -4654,7 +4728,103 @@ export function packSpheres(items, options = {}) {
     `Unable to satisfy invariant final shell radius ${targetRadius} after ${maximumAttempts} descending packing attempts: ${lastError?.message || "unknown failure"}`
   );
   error.cause = lastError;
+  if (options.constraintFallback === true) {
+    return relaxedProbePacking(probe, items, options, {
+      error, targetRadius, attempts: maximumAttempts, retryReasons, exactOppositeTangentRadius
+    });
+  }
   throw error;
+}
+
+function recoverBlockedCategoryProbe(items, options, error) {
+  return relaxedProbePacking(quantitativeCategoryProbe(items, options, error), items, options, { error, attempts: 0 });
+}
+
+function quantitativeCategoryProbe(items, options, error) {
+  // A same-colour seed can be sealed off before its smaller followers arrive.
+  // Retry the sizing pass without semantic contacts, retaining every physical
+  // radius and ledger field. This is opt-in and never masks malformed input.
+  const quantitative = items.map((item) => ({
+    ...item,
+    requiredShellContact: false,
+    outerSeamContact: false,
+    requiredContactIds: [],
+    requiredContactClusters: [],
+    requiredOppositeShellContactId: null,
+    outerClusterBias: 0,
+    surfacePriority: 0,
+    surfaceAperture: 0,
+    hemispherePreference: undefined
+  }));
+  const probe = packSpheresPass(quantitative, {
+    ...options,
+    gap: Math.max(options.gap ?? DEFAULTS.gap,
+      options.categoryContactGap ?? DEFAULTS.categoryContactGap,
+      options.categoryInterClusterGap ?? DEFAULTS.categoryInterClusterGap),
+    categoryClustering: false,
+    categoryHemispherePreferences: {},
+    gravityCenter: "enclosure",
+    radialSizeBias: false,
+    recenter: false,
+    verify: false
+  });
+  Object.assign(probe.stats, {
+    sizingProbeRecovered: true,
+    sizingProbeRecoveryReason: error.message
+  });
+  return probe;
+}
+
+function relaxedProbePacking(probe, items, options, {
+  error, targetRadius = null, attempts, retryReasons = [], exactOppositeTangentRadius = null
+}) {
+  normalizeItems(items);
+  // Reuse the complete probe, not a partially placed failed replay. This
+  // relaxes landmark geometry without dropping or resizing any holder.
+  const offset = options.recenter ? scaled(probe.center, -1) : { x: 0, y: 0, z: 0 };
+  const fallback = {
+    ...probe,
+    center: options.recenter ? { x: 0, y: 0, z: 0 } : { ...probe.center },
+    gravityCenter: add(probe.gravityCenter, offset),
+    items: probe.items.map((item) => ({
+      ...item,
+      position: add(item.position, offset)
+    })),
+    stats: {
+      ...probe.stats,
+      fixedShellProbeRadius: probe.radius,
+      fixedShellTargetRadius: targetRadius,
+      fixedShellTargetMode: "relaxed-probe",
+      fixedShellAxisContactRadius: exactOppositeTangentRadius,
+      fixedShellAttempts: attempts,
+      fixedShellRetryReasons: retryReasons,
+      constraintFallbackUsed: true,
+      constraintFallbackReason: error.message,
+      ...(probe.stats.sizingProbeRecovered ? {
+        probeFallbackUsed: true,
+        probeFallbackReason: probe.stats.sizingProbeRecoveryReason,
+        probeFallbackMode: "unclustered-sizing"
+      } : {})
+    }
+  };
+  const verification = validateSpherePacking(fallback, {
+    gap: options.gap ?? DEFAULTS.gap,
+    tolerance: Math.max(Number(options.collisionTolerance ?? DEFAULTS.collisionTolerance), 1e-9),
+    categoryClustering: options.categoryClustering,
+    categoryContactGap: options.categoryContactGap ?? DEFAULTS.categoryContactGap,
+    categoryInterClusterGap: options.categoryInterClusterGap ?? DEFAULTS.categoryInterClusterGap
+  });
+  if (!verification.valid || fallback.items.length !== items.length) {
+    throw new Error("Relaxed packing failed geometry or holder-count verification", { cause: error });
+  }
+  Object.assign(fallback.stats, {
+    gravityCenter: { ...fallback.gravityCenter },
+    maxOverlap: verification.maxOverlap,
+    maxGapViolation: verification.maxGapViolation,
+    maxEnclosingExcess: verification.maxEnclosingExcess,
+    valid: verification.valid
+  });
+  return fallback;
 }
 
 /** Alias that states the intended largest-to-smallest policy explicitly. */

@@ -9,12 +9,14 @@ import {
   UNISWAP_V2_PAIR_ABI,
   UNISWAP_V3_FACTORY_ABI,
   UNISWAP_V3_POOL_ABI
-} from "./config.js?v=20260829-burn-arrows-total";
+} from "./config.js?v=20261127-v3-curved-flows";
 import {
   UNICRYPT_ACTIVE_ALLOCATION_FALLBACKS,
   UNICRYPT_ACTIVE_FALLBACK_BLOCK,
   UNICRYPT_WALLETS
-} from "./unicrypt-wallets.js?v=20260829-burn-arrows-total";
+} from "./unicrypt-wallets.js?v=20261127-v3-curved-flows";
+import { createJsonClient } from "./request-client.js?v=20261127-v3-curved-flows";
+import { loadMigrationOutflow } from "./migration-flow-service.js?v=20261127-v3-curved-flows";
 
 const { ethers } = window;
 const UNICRYPT_SET = new Set(UNICRYPT_WALLETS.map((address) => address.toLowerCase()));
@@ -55,35 +57,34 @@ const KNOWN_IDENTITIES = new Map([
   [CONFIG.protocol.burns[1].toLowerCase(), { label: "Burn Wallet 02", role: "burn" }],
   [CONFIG.protocol.cultWethPair.toLowerCase(), { label: "CULT / WETH", role: "pool" }],
   [CONFIG.protocol.uncxVesting.toLowerCase(), { label: "UNCX Vesting Contract", role: "unicrypt-vesting", isContract: true }],
-  ...CONFIG.lmWallets.map((wallet, index) => [wallet.address.toLowerCase(), { label: wallet.label, role: `lm-${index + 1}` }])
+  ...CONFIG.lmWallets.map((wallet, index) => [wallet.address.toLowerCase(), { label: wallet.label, role: `lm-${index + 1}` }]),
+  ...CONFIG.v3.wallets.map((wallet) => [wallet.address.toLowerCase(), { label: wallet.label }])
 ]);
 
-const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-
 function withTimeout(promise, milliseconds, label = "Request") {
+  let timer;
   return Promise.race([
     promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out`)), milliseconds))
-  ]);
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out`)), milliseconds); })
+  ]).finally(() => clearTimeout(timer));
 }
 
-async function fetchJson(url, { attempts = CONFIG.loading.retryCount, timeout = CONFIG.loading.requestTimeoutMs } = {}) {
-  let lastError;
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
-    try {
-      const response = await fetch(url, { signal: controller.signal, cache: "no-store" });
-      if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-      return await response.json();
-    } catch (error) {
-      lastError = error;
-      if (attempt + 1 < attempts) await delay(450 * (attempt + 1));
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  throw lastError || new Error("Request failed");
+let requestProgress;
+const requestJson = createJsonClient({
+  intervalMs: CONFIG.loading.explorerRequestIntervalMs,
+  attempts: CONFIG.loading.retryCount,
+  timeoutMs: CONFIG.loading.requestTimeoutMs,
+  maxCooldownWaitMs: 30000,
+  skipQueuedCooldown: true
+});
+
+function fetchJson(url, options = {}) {
+  return requestJson(url, {
+    ...options,
+    onRetry: ({ origin, status, delayMs, deferred }) => requestProgress?.(deferred
+      ? `${new URL(origin).hostname}: temporary pause. Continuing with available balances.`
+      : `${new URL(origin).hostname}: ${status || "network/browser access error"}. Retrying in ${Math.ceil(delayMs / 1000)}s.`)
+  });
 }
 
 let providerPromise;
@@ -95,7 +96,10 @@ export async function getReadProvider() {
     let lastError;
     for (const url of CONFIG.network.rpc) {
       try {
-        const provider = new ethers.providers.StaticJsonRpcProvider(url, { chainId: 1, name: "homestead" });
+        const provider = new ethers.providers.StaticJsonRpcProvider(
+          { url, timeout: 6500, throttleLimit: 1 },
+          { chainId: 1, name: "homestead" }
+        );
         await withTimeout(provider.getBlockNumber(), 6500, "Ethereum RPC");
         return provider;
       } catch (error) {
@@ -119,10 +123,10 @@ async function getPortfolioProvider(networkKey) {
     let lastError;
     for (const url of network.rpc) {
       try {
-        const provider = new ethers.providers.StaticJsonRpcProvider(url, {
-          chainId: network.chainId,
-          name: network.key
-        });
+      const provider = new ethers.providers.StaticJsonRpcProvider(
+        { url, timeout: 6500, throttleLimit: 1 },
+        { chainId: network.chainId, name: network.key }
+      );
         await withTimeout(provider.getBlockNumber(), 6500, `${network.name} RPC`);
         return provider;
       } catch (error) {
@@ -456,15 +460,29 @@ function uniqueSortedHolders(items) {
   return [...unique.values()].sort(compareHolderBalance);
 }
 
-async function fetchTokenInfo(token) {
-  const info = await fetchJson(`${CONFIG.network.blockscout}/api/v2/tokens/${token.address}`);
+async function fetchTokenInfo(token, { provider, blockTag } = {}) {
+  const chainInfo = async () => {
+    if (!provider) throw new Error("Ethereum RPC unavailable");
+    const contract = new ethers.Contract(token.address, ERC20_ABI, provider);
+    const [supply, decimals] = await withTimeout(Promise.all([
+      contract.totalSupply({ blockTag }), contract.decimals({ blockTag })
+    ]), CONFIG.loading.requestTimeoutMs, `${token.symbol} token supply`);
+    return { totalSupplyRaw: supply.toString(), decimals: Number(decimals), supplyVerified: true };
+  };
+  const [indexed, chain] = await Promise.allSettled([
+    fetchJson(`${CONFIG.network.blockscout}/api/v2/tokens/${token.address}`), chainInfo()
+  ]);
+  if (indexed.status === "rejected" && chain.status === "rejected") throw indexed.reason;
+  const info = indexed.status === "fulfilled" ? indexed.value : {};
   return {
     ...token,
     decimals: Number(info.decimals ?? 18),
     totalSupplyRaw: String(info.total_supply ?? "0"),
     holderCount: tokenHolderCount(info),
     indexedUsd: Number(info.exchange_rate || 0),
-    icon: info.icon_url || null
+    icon: info.icon_url || null,
+    ...(chain.status === "fulfilled" ? chain.value : {}),
+    metadataWarning: indexed.status === "rejected" ? `${token.symbol} holder index unavailable: ${indexed.reason.message}` : null
   };
 }
 
@@ -477,52 +495,59 @@ async function fetchLegacyHolderCandidates(token, onProgress) {
   let page = 1;
   let lastPageSize = pageSize;
 
-  while (page <= plannedPages || lastPageSize === pageSize) {
-    const params = new URLSearchParams({
-      module: "token",
-      action: "getTokenHolders",
-      contractaddress: token.address,
-      page: String(page),
-      offset: String(pageSize)
-    });
-    const payload = await fetchJson(`${CONFIG.network.blockscout}/api?${params.toString()}`, {
-      timeout: CONFIG.loading.holderRequestTimeoutMs
-    });
-    if (!Array.isArray(payload?.result) || String(payload.status) !== "1") {
-      throw new Error(String(payload?.message || payload?.result || "Legacy holder API unavailable"));
-    }
-    const rows = payload.result;
-    const beforePage = seenAddresses.size;
-    rows.forEach((entry) => {
-      const item = normalizeHolderEntry(entry, token);
-      const key = item?.address.toLowerCase();
-      if (item && !seenAddresses.has(key)) {
-        seenAddresses.add(key);
-        items.push(item);
+  try {
+    while (page <= plannedPages || lastPageSize === pageSize) {
+      const params = new URLSearchParams({
+        module: "token",
+        action: "getTokenHolders",
+        contractaddress: token.address,
+        page: String(page),
+        offset: String(pageSize)
+      });
+      const payload = await fetchJson(`${CONFIG.network.blockscout}/api?${params.toString()}`, {
+        timeout: CONFIG.loading.holderRequestTimeoutMs
+      });
+      if (!Array.isArray(payload?.result) || String(payload.status) !== "1") {
+        throw new Error(String(payload?.message || payload?.result || "Legacy holder API unavailable"));
       }
-    });
-    lastPageSize = rows.length;
-    if (rows.length && seenAddresses.size === beforePage) {
-      throw new Error("Legacy API repeated a holder page without new addresses");
+      const rows = payload.result;
+      const beforePage = seenAddresses.size;
+      rows.forEach((entry) => {
+        const item = normalizeHolderEntry(entry, token);
+        const key = item?.address.toLowerCase();
+        if (item && !seenAddresses.has(key)) {
+          seenAddresses.add(key);
+          items.push(item);
+        }
+      });
+      lastPageSize = rows.length;
+      if (rows.length && seenAddresses.size === beforePage) {
+        throw new Error("Legacy API repeated a holder page without new addresses");
+      }
+      onProgress?.({ token: token.symbol, source: "Blockscout Legacy", page, loaded: seenAddresses.size, total: expected });
+      page += 1;
+      if (!rows.length || (page > plannedPages && lastPageSize < pageSize)) break;
     }
-    onProgress?.({ token: token.symbol, source: "Blockscout Legacy", page, loaded: seenAddresses.size, total: expected });
-    page += 1;
-    if (!rows.length || (page > plannedPages && lastPageSize < pageSize)) break;
-  }
 
-  const rows = uniqueSortedHolders(items);
-  if (expected > 0 && rows.length < expected) {
-    throw new Error(`Legacy API returned ${rows.length} of ${expected} indexed holders`);
+    const rows = uniqueSortedHolders(items);
+    if (expected > 0 && rows.length < expected) {
+      throw new Error(`Legacy API returned ${rows.length} of ${expected} indexed holders`);
+    }
+    return {
+      rows,
+      source: "Blockscout Legacy API",
+      sourceId: "blockscout-legacy",
+      complete: (expected > 0 ? rows.length >= expected : lastPageSize < pageSize)
+        && (rows.length > 0 || !positiveRawBalance(token.totalSupplyRaw)),
+      expected,
+      pages: page - 1,
+      fallbackReason: rows.length === 0 && positiveRawBalance(token.totalSupplyRaw)
+        ? "Holder index contains no balances for a positive supply" : null
+    };
+  } catch (error) {
+    error.partialHolderFetch = { rows: uniqueSortedHolders(items), pages: page - 1 };
+    throw error;
   }
-  return {
-    rows,
-    source: "Blockscout Legacy API",
-    sourceId: "blockscout-legacy",
-    complete: expected > 0 ? rows.length >= expected : lastPageSize < pageSize,
-    expected,
-    pages: page - 1,
-    fallbackReason: null
-  };
 }
 
 async function fetchV2HolderCandidates(token, onProgress, fallbackReason = null) {
@@ -533,45 +558,55 @@ async function fetchV2HolderCandidates(token, onProgress, fallbackReason = null)
   let nextPage = null;
   let page = 0;
 
-  do {
-    const params = new URLSearchParams();
-    if (nextPage) {
-      Object.entries(nextPage).forEach(([key, value]) => {
-        if (value !== null && value !== undefined) params.set(key, String(value));
-      });
-    }
-    const cursor = params.toString();
-    if (page > 0 && seenCursors.has(cursor)) throw new Error("Blockscout V2 repeated the same holder cursor");
-    seenCursors.add(cursor);
-    const suffix = cursor ? `?${cursor}` : "";
-    const payload = await fetchJson(`${CONFIG.network.blockscout}/api/v2/tokens/${token.address}/holders${suffix}`, {
-      timeout: CONFIG.loading.holderRequestTimeoutMs
-    });
-    if (!Array.isArray(payload?.items)) throw new Error("Blockscout V2 returned no holder list");
-    payload.items.forEach((entry) => {
-      const item = normalizeHolderEntry(entry, token);
-      const key = item?.address.toLowerCase();
-      if (item && !seenAddresses.has(key)) {
-        seenAddresses.add(key);
-        items.push(item);
+  try {
+    do {
+      const params = new URLSearchParams();
+      if (nextPage) {
+        Object.entries(nextPage).forEach(([key, value]) => {
+          if (value !== null && value !== undefined) params.set(key, String(value));
+        });
       }
-    });
-    page += 1;
-    onProgress?.({ token: token.symbol, source: "Blockscout V2", page, loaded: seenAddresses.size, total: expected });
-    const cursorValues = payload.next_page_params;
-    nextPage = cursorValues && Object.keys(cursorValues).length ? cursorValues : null;
-  } while (nextPage);
+      const cursor = params.toString();
+      if (page > 0 && seenCursors.has(cursor)) throw new Error("Blockscout V2 repeated the same holder cursor");
+      seenCursors.add(cursor);
+      const suffix = cursor ? `?${cursor}` : "";
+      const payload = await fetchJson(`${CONFIG.network.blockscout}/api/v2/tokens/${token.address}/holders${suffix}`, {
+        timeout: CONFIG.loading.holderRequestTimeoutMs
+      });
+      if (!Array.isArray(payload?.items)) throw new Error("Blockscout V2 returned no holder list");
+      payload.items.forEach((entry) => {
+        const item = normalizeHolderEntry(entry, token);
+        const key = item?.address.toLowerCase();
+        if (item && !seenAddresses.has(key)) {
+          seenAddresses.add(key);
+          items.push(item);
+        }
+      });
+      page += 1;
+      onProgress?.({ token: token.symbol, source: "Blockscout V2", page, loaded: seenAddresses.size, total: expected });
+      const cursorValues = payload.next_page_params;
+      nextPage = cursorValues && Object.keys(cursorValues).length ? cursorValues : null;
+    } while (nextPage);
 
-  const rows = uniqueSortedHolders(items);
-  return {
-    rows,
-    source: "Blockscout V2 API",
-    sourceId: "blockscout-v2",
-    complete: true,
-    expected,
-    pages: page,
-    fallbackReason
-  };
+    const rows = uniqueSortedHolders(items);
+    return {
+      rows,
+      source: "Blockscout V2 API",
+      sourceId: "blockscout-v2",
+      complete: (expected > 0 ? rows.length >= expected : true)
+        && (rows.length > 0 || !positiveRawBalance(token.totalSupplyRaw)),
+      expected,
+      pages: page,
+      fallbackReason: rows.length === 0 && positiveRawBalance(token.totalSupplyRaw)
+        ? "Holder index contains no balances for a positive supply"
+        : expected > rows.length
+        ? `Blockscout V2 returned ${rows.length} of ${expected} indexed holders`
+        : fallbackReason
+    };
+  } catch (error) {
+    error.partialHolderFetch = { rows: uniqueSortedHolders(items), pages: page };
+    throw error;
+  }
 }
 
 async function fetchHolderCandidates(token, onProgress) {
@@ -580,7 +615,34 @@ async function fetchHolderCandidates(token, onProgress) {
   } catch (error) {
     console.warn(`${token.symbol} legacy holder API unavailable; using complete V2 pagination`, error);
     onProgress?.({ token: token.symbol, source: "Blockscout V2 fallback", page: 0, loaded: 0, total: token.holderCount || 0 });
-    return fetchV2HolderCandidates(token, onProgress, error.message);
+    try {
+      const result = await fetchV2HolderCandidates(token, onProgress, error.message);
+      if (!result.complete && error.partialHolderFetch?.rows.length) {
+        return {
+          ...result,
+          rows: uniqueSortedHolders([...error.partialHolderFetch.rows, ...result.rows]),
+          source: "Blockscout partial index",
+          sourceId: "blockscout-partial",
+          pages: error.partialHolderFetch.pages + result.pages
+        };
+      }
+      return result;
+    } catch (v2Error) {
+      const rows = uniqueSortedHolders([
+        ...(error.partialHolderFetch?.rows || []),
+        ...(v2Error.partialHolderFetch?.rows || [])
+      ]);
+      if (!rows.length) throw v2Error;
+      return {
+        rows,
+        source: "Blockscout partial index",
+        sourceId: "blockscout-partial",
+        complete: false,
+        expected: token.holderCount || 0,
+        pages: (error.partialHolderFetch?.pages || 0) + (v2Error.partialHolderFetch?.pages || 0),
+        fallbackReason: `${error.message}; ${v2Error.message}`
+      };
+    }
   }
 }
 
@@ -757,7 +819,7 @@ async function fetchMarketPrices() {
     CONFIG.tokens.weth.coingeckoId,
     CONFIG.tokens.ena.coingeckoId,
     CONFIG.portfolio.idriss.coingeckoId,
-    "matic-network"
+    "matic-network", "usd-coin", "tether", "dai"
   ].join(",");
   const payload = await fetchJson(`https://api.coingecko.com/api/v3/simple/price?ids=${ids}&vs_currencies=usd,eth`, { attempts: 2 });
   return {
@@ -767,6 +829,9 @@ async function fetchMarketPrices() {
     enaUsd: Number(payload[CONFIG.tokens.ena.coingeckoId]?.usd || 0),
     idrissUsd: Number(payload[CONFIG.portfolio.idriss.coingeckoId]?.usd || 0),
     polUsd: Number(payload["matic-network"]?.usd || 0),
+    usdcUsd: Number(payload["usd-coin"]?.usd || 0),
+    usdtUsd: Number(payload.tether?.usd || 0),
+    daiUsd: Number(payload.dai?.usd || 0),
     source: "CoinGecko + CULT/WETH"
   };
 }
@@ -1053,6 +1118,8 @@ function isKnownPortfolioToken(networkKey, address) {
   const referenceKey = `${networkKey}:${lower}`;
   const curatedProposalAsset = CONFIG.portfolio.references.some((reference) => (
     (reference.assetRefs || []).some((assetRef) => String(assetRef).toLowerCase() === referenceKey)
+    || ((reference.balanceTokens || []).some((address) => address.toLowerCase() === lower)
+      && reference.sources.some((source) => source.network === networkKey))
   ));
   if (curatedProposalAsset) return true;
   return (networkKey === "ethereum" && [
@@ -1147,6 +1214,72 @@ async function fetchLegacyRvltAsset(source, market) {
   };
 }
 
+function configuredPortfolioTokens(source) {
+  const addresses = new Set();
+  for (const reference of CONFIG.portfolio.references) {
+    if (!reference.sources.some((candidate) => candidate.network === source.network
+      && candidate.address.toLowerCase() === source.address.toLowerCase())) continue;
+    for (const address of reference.balanceTokens || []) addresses.add(address.toLowerCase());
+    for (const assetRef of reference.assetRefs || []) {
+      const [network, address] = assetRef.split(":");
+      if (network === source.network) addresses.add(address.toLowerCase());
+    }
+    if (reference.sablier?.network === source.network) addresses.add(reference.sablier.asset.toLowerCase());
+  }
+  return [...addresses];
+}
+
+async function fetchRpcPortfolioBalances(source, market, { tokens, native }) {
+  const provider = await getPortfolioProvider(source.network);
+  const addresses = tokens ? configuredPortfolioTokens(source) : [];
+  const [nativeResult, ...results] = await Promise.allSettled([
+    native ? withTimeout(provider.getBalance(source.address), 7000, "Portfolio native balance") : Promise.resolve(null),
+    ...addresses.map(async (address) => {
+      const contract = new ethers.Contract(address, ERC20_ABI, provider);
+      const raw = await withTimeout(contract.balanceOf(source.address), 7000, "Portfolio token balance");
+      if (raw.toString() === "0") return null;
+      const [decimals, symbol] = await Promise.all([
+        withTimeout(contract.decimals(), 6500, "Portfolio token decimals"),
+        withTimeout(contract.symbol(), 6500, "Portfolio token symbol").catch(() => shortAddress(address))
+      ]);
+      const amount = normalizeRaw(raw.toString(), Number(decimals));
+      const unitUsd = portfolioTokenPrice(source.network, address, 0, market);
+      return { id: `erc20:${source.network}:${address}`, chain: source.network,
+        sourceAddress: source.address, address, name: String(symbol), symbol: String(symbol),
+        type: "ERC-20", amount, unitUsd, valueUsd: amount * unitUsd,
+        priced: unitUsd > 0, verified: true, balanceSource: "RPC" };
+    })
+  ]);
+  return {
+    assets: results.flatMap((result) => result.status === "fulfilled" && result.value ? [result.value] : []),
+    nativeRaw: nativeResult.status === "fulfilled" ? nativeResult.value?.toString() ?? null : null,
+    errors: results.flatMap((result, index) => result.status === "rejected" ? [`RPC token ${shortAddress(addresses[index])}`] : [])
+  };
+}
+
+async function pricePortfolioAssets(assets, networkKey) {
+  const missing = assets.filter((asset) => asset.address && !asset.priced);
+  if (!missing.length) return assets;
+  try {
+    const addresses = [...new Set(missing.map((asset) => asset.address.toLowerCase()))];
+    const pairs = await fetchJson(`https://api.dexscreener.com/tokens/v1/${networkKey}/${addresses.join(",")}`, { attempts: 1, timeout: 6500 });
+    const prices = new Map();
+    for (const pair of Array.isArray(pairs) ? pairs : []) {
+      const address = String(pair.baseToken?.address || "").toLowerCase();
+      const price = Number(pair.priceUsd);
+      const liquidity = Number(pair.liquidity?.usd);
+      if (pair.chainId !== networkKey || !addresses.includes(address)
+        || !Number.isFinite(price) || !(price > 0) || !Number.isFinite(liquidity) || !(liquidity > 0)) continue;
+      if (!prices.has(address) || liquidity > prices.get(address).liquidity) prices.set(address, { price, liquidity });
+    }
+    return assets.map((asset) => {
+      const quote = !asset.priced && prices.get(String(asset.address || "").toLowerCase());
+      return quote ? { ...asset, unitUsd: quote.price, valueUsd: asset.amount * quote.price,
+        priced: true, priceSource: "DEX Screener" } : asset;
+    });
+  } catch { return assets; }
+}
+
 async function fetchPortfolioSource(source, market) {
   const network = CONFIG.portfolio.networks[source.network];
   if (!network) throw new Error(`Unknown network ${source.network}`);
@@ -1157,16 +1290,19 @@ async function fetchPortfolioSource(source, market) {
     fetchJson(addressUrl, { attempts: 1, timeout: 8500 }),
     fetchLegacyRvltAsset(source, market)
   ]);
-  const errors = [];
-  if (tokensResult.status === "rejected") errors.push("token index");
-  if (addressResult.status === "rejected") errors.push("native balance");
-  if (tokensResult.status === "rejected" && addressResult.status === "rejected") {
-    throw new Error(`${network.name} balances unavailable for ${shortAddress(source.address)}`);
-  }
+  const tokenIndexAvailable = tokensResult.status === "fulfilled" && Array.isArray(tokensResult.value);
+  const indexedNativeRaw = addressResult.status === "fulfilled" ? addressResult.value?.coin_balance ?? null : null;
+  const rpc = !tokenIndexAvailable || indexedNativeRaw == null
+    ? await fetchRpcPortfolioBalances(source, market, { tokens: !tokenIndexAvailable, native: indexedNativeRaw == null })
+      .catch(() => ({ assets: [], nativeRaw: null, errors: ["RPC balances unavailable"] }))
+    : { assets: [], nativeRaw: null, errors: [] };
+  const errors = [...rpc.errors];
+  if (!tokenIndexAvailable) errors.push("token index unavailable; only configured assets checked by RPC");
   const indexed = tokensResult.status === "fulfilled" && Array.isArray(tokensResult.value)
     ? tokensResult.value.map((entry) => indexedPortfolioAsset(entry, source.network, source.address, market)).filter(Boolean)
     : [];
-  const nativeRaw = addressResult.status === "fulfilled" ? addressResult.value?.coin_balance : null;
+  const nativeRaw = indexedNativeRaw ?? rpc.nativeRaw;
+  if (nativeRaw == null) errors.push("native balance unavailable");
   const nativeAmount = nativeRaw == null ? 0 : normalizeRaw(nativeRaw, 18);
   const nativeUnitUsd = Number(market[network.nativePriceKey] || 0);
   const nativeValueUsd = nativeAmount * nativeUnitUsd;
@@ -1188,7 +1324,7 @@ async function fetchPortfolioSource(source, market) {
   const legacy = legacyResult.status === "fulfilled" ? legacyResult.value : null;
   if (legacyResult.status === "rejected") errors.push("legacy RVLT");
   const unique = new Map();
-  [...indexed, ...(native ? [native] : []), ...(legacy ? [legacy] : [])].forEach((asset) => {
+  [...indexed, ...rpc.assets, ...(native ? [native] : []), ...(legacy ? [legacy] : [])].forEach((asset) => {
     const current = unique.get(asset.id);
     if (!current || Number(asset.valueUsd || 0) >= Number(current.valueUsd || 0)) unique.set(asset.id, asset);
   });
@@ -1196,7 +1332,7 @@ async function fetchPortfolioSource(source, market) {
     ...source,
     networkName: network.name,
     explorerUrl: `${network.explorer}${source.address}`,
-    assets: [...unique.values()],
+    assets: await pricePortfolioAssets([...unique.values()], source.network),
     complete: errors.length === 0,
     errors
   };
@@ -1313,6 +1449,8 @@ function portfolioReferenceRow(definition, sources, extraAssets = [], warning = 
   const innerCultAmount = innerSupplyAssets.reduce((sum, asset) => sum + Number(asset.amount || 0), 0);
   const innerSupplyValueUsd = innerSupplyAssets.reduce((sum, asset) => sum + Number(asset.valueUsd || 0), 0);
   const valueUsd = assets.reduce((sum, asset) => sum + Number(asset.valueUsd || 0), 0);
+  const unpricedAssets = assets.filter((asset) => !asset.priced).length;
+  const balancesComplete = sources.every((source) => source.complete !== false) && !warning;
   const firstSource = definition.sources[0];
   const firstNetwork = CONFIG.portfolio.networks[firstSource.network];
   const stream = assets.find((asset) => asset.type === "Vesting stream") || null;
@@ -1330,8 +1468,10 @@ function portfolioReferenceRow(definition, sources, extraAssets = [], warning = 
     innerSupplyValueUsd,
     innerCultAmount,
     pricedAssets: assets.filter((asset) => asset.priced).length,
-    unpricedAssets: assets.filter((asset) => !asset.priced).length,
-    complete: sources.every((source) => source.complete !== false) && !warning,
+    unpricedAssets,
+    complete: balancesComplete && unpricedAssets === 0,
+    valuationStatus: valueUsd > 0 ? balancesComplete && unpricedAssets === 0 ? "valued" : "partial"
+      : unpricedAssets > 0 ? "unpriced" : balancesComplete ? "empty" : "unavailable",
     warning,
     stream,
     explorerUrl: `${firstNetwork.explorer}${firstSource.address}`
@@ -1395,11 +1535,18 @@ async function loadPortfolioReferences(lmWallets, ethereumProvider, market) {
       warnings.length ? warnings.join(" ") : null
     );
   }));
-  const references = settled.filter((reference) => Number(reference.valueUsd || 0) > 0);
+  // Keep failed/unpriced positions in the data so missing valuations can be
+  // disclosed. Only the renderer filters positive, value-scaled bubbles.
+  const references = settled;
   return {
     references,
+    configuredCount: CONFIG.portfolio.references.length,
+    valuedCount: references.filter((reference) => Number(reference.valueUsd || 0) > 0).length,
     valueUsd: references.reduce((sum, reference) => sum + Number(reference.valueUsd || 0), 0),
-    warnings: settled.flatMap((reference) => reference.warning ? [`${reference.label}: ${reference.warning}`] : []),
+    warnings: settled.flatMap((reference) => [
+      ...(reference.warning ? [`${reference.label}: ${reference.warning}`] : []),
+      ...(reference.unpricedAssets > 0 ? [`${reference.label}: prices unavailable for ${reference.unpricedAssets} held asset(s)`] : [])
+    ]),
     complete: settled.every((reference) => reference.complete)
   };
 }
@@ -1424,8 +1571,12 @@ function specialBalanceRows(cultRows, dcultRows) {
 }
 
 async function ensureSpecialBalances(provider, token, rows, blockTag) {
-  const protocolAddresses = [CONFIG.protocol.treasury, ...CONFIG.protocol.burns, CONFIG.protocol.cultWethPair];
-  const addresses = token.symbol === "CULT" ? [...protocolAddresses, ...UNICRYPT_WALLETS] : protocolAddresses;
+  const protocolAddresses = [CONFIG.protocol.treasury, ...CONFIG.protocol.burns, CONFIG.protocol.cultWethPair,
+    ...(token.symbol === "CULT" ? [CONFIG.tokens.dcult.address] : [])];
+  const trackedAddresses = CONFIG.v3.wallets.map((wallet) => wallet.address);
+  const addresses = [...new Set(token.symbol === "CULT"
+    ? [...protocolAddresses, ...UNICRYPT_WALLETS, ...trackedAddresses]
+    : [...protocolAddresses, ...trackedAddresses])];
   const existing = new Map(rows.map((row) => [row.address.toLowerCase(), row]));
   if (!provider) return rows;
   try {
@@ -1521,11 +1672,126 @@ function buildWalletRows(cultRows, dcultRows, market, unicryptAllocationState) {
     });
 }
 
+async function readV3Balances(provider, token, addresses, rows, blockTag) {
+  const existing = new Map(rows.map((row) => [row.address.toLowerCase(), row]));
+  if (!provider) return rows;
+  const live = await readBalancesMulticall(provider, token.address, addresses, blockTag);
+  for (const address of addresses) {
+    const key = address.toLowerCase();
+    const balance = live.get(key);
+    if (!balance) continue;
+    if (balance.isZero()) { existing.delete(key); continue; }
+    existing.set(key, {
+      ...existing.get(key), address: ethers.utils.getAddress(address),
+      label: KNOWN_IDENTITIES.get(key)?.label || shortAddress(address),
+      balanceRaw: balance.toString(), amount: normalizeRaw(balance.toString(), token.decimals),
+      verified: true
+    });
+  }
+  return uniqueSortedHolders([...existing.values()]);
+}
+
+async function loadZkfolData(provider, blockTag, market, onProgress, holderProgress) {
+  const warnings = [];
+  onProgress?.("Loading zkFOL token and complete holder list");
+  const token = await fetchTokenInfo(CONFIG.tokens.zkfol, { provider, blockTag }).catch((error) => {
+    warnings.push(`zkFOL metadata: ${error.message}`);
+    return { ...CONFIG.tokens.zkfol, totalSupplyRaw: "0", holderCount: 0, indexedUsd: 0 };
+  });
+  if (token.metadataWarning) warnings.push(token.metadataWarning);
+  if (!positiveRawBalance(token.totalSupplyRaw)) throw new Error("zkFOL total supply unavailable");
+  const holderFetch = await fetchHolderCandidates(token, holderProgress).catch((error) => {
+    warnings.push(`zkFOL holders: ${error.message}`);
+    return { rows: [], complete: false, source: "unavailable", pages: 0 };
+  });
+  if (!holderFetch.complete) warnings.push(`zkFOL holder list incomplete${holderFetch.fallbackReason ? `: ${holderFetch.fallbackReason}` : ""}`);
+  const verification = await verifyHolders(provider, token, holderFetch.rows, blockTag);
+  const tracked = [...new Set([
+    CONFIG.v3.pool, CONFIG.v3.migration, ...CONFIG.v3.burns,
+    ...CONFIG.v3.wallets.map((row) => row.address)
+  ])];
+  const holders = await readV3Balances(provider, token, tracked, verification.rows, blockTag);
+  let pool = null;
+  if (provider) {
+    try {
+      const pair = new ethers.Contract(CONFIG.v3.pool, UNISWAP_V2_PAIR_ABI, provider);
+      const [token0, token1, reserves] = await withTimeout(Promise.all([
+        pair.token0({ blockTag }), pair.token1({ blockTag }), pair.getReserves({ blockTag })
+      ]), CONFIG.loading.requestTimeoutMs, "zkFOL pool");
+      const pairTokens = [token0.toLowerCase(), token1.toLowerCase()];
+      if (!pairTokens.includes(token.address.toLowerCase()) || !pairTokens.includes(CONFIG.tokens.weth.address.toLowerCase())) {
+        throw new Error("Configured pair is not zkFOL/WETH");
+      }
+      const first = pairTokens[0] === token.address.toLowerCase();
+      const tokenRaw = (first ? reserves.reserve0 : reserves.reserve1).toString();
+      const wethRaw = (first ? reserves.reserve1 : reserves.reserve0).toString();
+      const tokenAmount = normalizeRaw(tokenRaw, token.decimals);
+      const wethAmount = normalizeRaw(wethRaw, 18);
+      pool = { address: CONFIG.v3.pool, token0, token1, tokenRaw, wethRaw, tokenAmount, wethAmount, verified: true };
+    } catch (error) { warnings.push(`zkFOL pool: ${error.message}`); }
+  }
+  const unitEth = pool?.tokenAmount > 0 ? pool.wethAmount / pool.tokenAmount : 0;
+  const unitUsd = unitEth * (market.ethUsd || 0) || token.indexedUsd || 0;
+  onProgress?.("Reading migration and team wallet balances");
+  const walletAssets = new Map(CONFIG.v3.wallets.map((row) => [row.address, []]));
+  const assetTokens = [
+    ...CONFIG.v3.balanceTokens,
+    { ...CONFIG.tokens.cult, decimals: 18, unitUsd: market.cultUsd },
+    { ...token, unitUsd }
+  ];
+  let assetsComplete = Boolean(provider);
+  if (provider) {
+    const results = await Promise.allSettled(assetTokens.map(async (asset) => {
+      const live = await readBalancesMulticall(provider, asset.address, [...walletAssets.keys()], blockTag);
+      for (const [address, assets] of walletAssets) {
+        const balance = live.get(address);
+        if (!balance) { assetsComplete = false; continue; }
+        const amount = normalizeRaw(balance.toString(), asset.decimals);
+        if (!(amount > 0)) continue;
+        const price = asset.priceKey ? market[asset.priceKey] || 0 : asset.unitUsd || 0;
+        assets.push({ address: asset.address, symbol: asset.symbol, amount, raw: balance.toString(), valueUsd: amount * price });
+      }
+    }));
+    if (results.some((result) => result.status === "rejected")) assetsComplete = false;
+    await Promise.all(CONFIG.v3.wallets.map(async (wallet) => {
+      try {
+        const raw = await withTimeout(provider.getBalance(wallet.address, blockTag), 9000, "Team ETH balance");
+        const amount = normalizeRaw(raw.toString(), 18);
+        if (amount > 0) walletAssets.get(wallet.address).push({ symbol: "ETH", address: null, raw: raw.toString(), amount, valueUsd: amount * (market.ethUsd || 0) });
+      } catch { assetsComplete = false; }
+    }));
+  }
+  if (!assetsComplete) warnings.push("Some tracked wallet balances are unavailable");
+  return {
+    available: true, token: { ...token, totalSupply: normalizeRaw(token.totalSupplyRaw, token.decimals) },
+    holders, pool, unitUsd, unitEth, warnings, blockTag,
+    wallets: CONFIG.v3.wallets.map((wallet) => ({ ...wallet, assets: walletAssets.get(wallet.address), assetsComplete })),
+    completeness: { loaded: holders.length, total: token.holderCount, complete: holderFetch.complete, source: holderFetch.source, pages: holderFetch.pages },
+    verifiedHolders: verification.verified
+  };
+}
+
+export async function reloadMigrationOutflow({blockTag,market,onProgress,provider}={}){
+  const readProvider=provider===undefined?await getReadProvider().catch(()=>null):provider;
+  return loadMigrationOutflow({blockTag,market,onProgress,
+    getReceipt:readProvider?hash=>withTimeout(readProvider.getTransactionReceipt(hash),9000,"Flow receipt"):null,
+    fallbackRequestJson:url=>fetchJson(url,{attempts:1,timeout:15000})});
+}
+
 export async function loadUniverseData({ onProgress } = {}) {
+  requestProgress = onProgress;
+  try {
+    return await loadUniverseDataOnce({ onProgress });
+  } finally {
+    requestProgress = null;
+  }
+}
+
+async function loadUniverseDataOnce({ onProgress } = {}) {
   const warnings = [];
   onProgress?.("Connecting to Ethereum and market prices");
 
-  const providerResult = await getReadProvider().catch((error) => {
+  let providerResult = await getReadProvider().catch((error) => {
     warnings.push(`RPC: ${error.message}`);
     return null;
   });
@@ -1533,17 +1799,27 @@ export async function loadUniverseData({ onProgress } = {}) {
     warnings.push(`Prices: ${error.message}`);
     return { ethUsd: 0, cultUsdIndexed: 0, cultEthIndexed: 0, enaUsd: 0, idrissUsd: 0, polUsd: 0, source: "unavailable" };
   });
-  const blockTag = providerResult ? Math.max(0, (await providerResult.getBlockNumber()) - 2) : undefined;
+  let blockTag;
+  if (providerResult) {
+    try {
+      blockTag = Math.max(0, (await withTimeout(providerResult.getBlockNumber(), CONFIG.loading.requestTimeoutMs, "Ethereum block number")) - 2);
+    } catch (error) {
+      warnings.push(`RPC: ${error.message}`);
+      providerResult = null;
+    }
+  }
 
   onProgress?.("Loading token data and holders");
   const [cultInfoResult, dcultInfoResult] = await Promise.allSettled([
-    fetchTokenInfo(CONFIG.tokens.cult),
-    fetchTokenInfo(CONFIG.tokens.dcult)
+    fetchTokenInfo(CONFIG.tokens.cult, { provider: providerResult, blockTag }),
+    fetchTokenInfo(CONFIG.tokens.dcult, { provider: providerResult, blockTag })
   ]);
   const cultInfo = cultInfoResult.status === "fulfilled" ? cultInfoResult.value : { ...CONFIG.tokens.cult, decimals: 18, totalSupplyRaw: "0", holderCount: 0, indexedUsd: 0 };
   const dcultInfo = dcultInfoResult.status === "fulfilled" ? dcultInfoResult.value : { ...CONFIG.tokens.dcult, decimals: 18, totalSupplyRaw: "0", holderCount: 0, indexedUsd: 0 };
   if (cultInfoResult.status === "rejected") warnings.push(`CULT info: ${cultInfoResult.reason.message}`);
   if (dcultInfoResult.status === "rejected") warnings.push(`dCULT info: ${dcultInfoResult.reason.message}`);
+  if (cultInfo.metadataWarning) warnings.push(cultInfo.metadataWarning);
+  if (dcultInfo.metadataWarning) warnings.push(dcultInfo.metadataWarning);
   const uncxUnclaimablePromise = readUnclaimableState(providerResult, blockTag, cultInfo.decimals);
   const uncxAllocationPromise = readUnicryptAllocationState(providerResult, blockTag, cultInfo.decimals);
 
@@ -1577,6 +1853,9 @@ export async function loadUniverseData({ onProgress } = {}) {
   let dcultRows = dcultHolderFetch.rows;
   if (cultCandidatesResult.status === "rejected") warnings.push(`CULT holders: ${cultCandidatesResult.reason.message}`);
   if (dcultCandidatesResult.status === "rejected") warnings.push(`dCULT holders: ${dcultCandidatesResult.reason.message}`);
+  for (const [token, result] of [["CULT", cultHolderFetch], ["dCULT", dcultHolderFetch]]) {
+    if (!result.complete && result.fallbackReason) warnings.push(`${token} holders incomplete: ${result.fallbackReason}`);
+  }
 
   onProgress?.(`Verifying top ${CONFIG.loading.onChainHolderSampleSize} holders at the finalized block`);
   const [cultVerification, dcultVerification] = await Promise.all([
@@ -1590,6 +1869,9 @@ export async function loadUniverseData({ onProgress } = {}) {
     ensureSpecialBalances(providerResult, dcultInfo, dcultRows, blockTag)
   ]);
   cultRows = upsertVerifiedVestingBalance(cultRows, cultInfo, uncxUnclaimable);
+  if (!cultRows.length && !dcultRows.length) {
+    throw new Error(`No indexed or on-chain balances could be loaded. ${warnings.join(" ")}`);
+  }
 
   onProgress?.("Checking Guardians and voting readiness");
   const governance = await readGovernanceState(providerResult, dcultRows, blockTag, onProgress).catch((error) => {
@@ -1609,6 +1891,15 @@ export async function loadUniverseData({ onProgress } = {}) {
     cultEth: pool?.cultEth || marketResult.cultEthIndexed || (cultUsd > 0 && marketResult.ethUsd > 0 ? cultUsd / marketResult.ethUsd : 0),
     legacyRvltUsd: 0
   };
+  const zkfol = await loadZkfolData(providerResult, blockTag, market, onProgress, holderProgress).catch((error) => ({
+    available: false, warnings: [`zkFOL: ${error.message}`], holders: [], wallets: [], pool: null,
+    token: { ...CONFIG.tokens.zkfol, totalSupplyRaw: "0", totalSupply: 0 },
+    completeness: { complete: false, loaded: 0, total: 0 }
+  }));
+  warnings.push(...zkfol.warnings);
+  const outflowPromise = reloadMigrationOutflow({blockTag,market,onProgress,provider:providerResult})
+  .catch(error => ({available:false,complete:false,totals:[],recipients:[],transactions:[],valueUsd:0,
+    warnings:[error.message],blockTag}));
   market.legacyRvltUsd = await fetchLegacyRvltPrice(market);
 
   onProgress?.("Reading LM wallets and positions");
@@ -1622,11 +1913,17 @@ export async function loadUniverseData({ onProgress } = {}) {
   onProgress?.("Reading external proposal and community references");
   const portfolio = await loadPortfolioReferences(lmWallets, providerResult, market).catch((error) => ({
     references: [],
+    configuredCount: CONFIG.portfolio.references.length,
+    valuedCount: 0,
     valueUsd: 0,
     warnings: [`Portfolio references: ${error.message}`],
     complete: false
   }));
   warnings.push(...portfolio.warnings);
+  const outflow = await outflowPromise;
+  if (!outflow.complete) warnings.push("Migration outflow history is partial; inspect the Outflow card");
+  if (outflow.review?.length) warnings.push(`Migration outflow: ${outflow.review.length} contract payments await classification`);
+  if (outflow.totals.length && !outflow.valuationComplete) warnings.push("Migration outflow: some asset prices are unavailable");
 
   const claimableUnicryptAllocations = uncxAllocations.allocations.filter((allocation) => (
     !UNCLAIMABLE_UNCX_OWNER_SET.has(allocation.owner.toLowerCase())
@@ -1693,6 +1990,8 @@ export async function loadUniverseData({ onProgress } = {}) {
       valueUsd: lmWallets.reduce((sum, wallet) => sum + wallet.valueUsd, 0)
     },
     portfolio,
+    zkfol,
+    outflow,
     unicrypt: {
       wallets: unicryptWallets,
       valueUsd: unicryptWallets.reduce((sum, wallet) => sum + wallet.valueUsd, 0),
@@ -1764,7 +2063,7 @@ export function fallbackUniverseData() {
     ],
     pool: { address: CONFIG.protocol.cultWethPair, label: "CULT / WETH Uniswap V2", cultAmount: 0, wethAmount: 0, valueUsd: 0 },
     lm: { wallets: CONFIG.lmWallets.map((wallet) => ({ ...wallet, assets: [], valueUsd: 0, pricedAssets: 0, positionCount: 0, activePositionCount: 0 })), valueUsd: 0 },
-    portfolio: { references: [], valueUsd: 0, warnings: [], complete: false },
+    portfolio: { references: [], configuredCount: CONFIG.portfolio.references.length, valuedCount: 0, valueUsd: 0, warnings: [], complete: false },
     unicrypt: {
       wallets: [],
       valueUsd: 0,

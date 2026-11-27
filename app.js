@@ -1,11 +1,15 @@
-import { CONFIG } from "./config.js?v=20260829-burn-arrows-total";
-import { fallbackUniverseData, loadUniverseData } from "./data-service.js?v=20260829-burn-arrows-total";
-import { UniverseScene } from "./scene.js?v=20260829-burn-arrows-total";
+import { CONFIG } from "./config.js?v=20261127-v3-curved-flows";
+import { fallbackUniverseData, loadUniverseData, reloadMigrationOutflow } from "./data-service.js?v=20261127-v3-curved-flows";
+import { UniverseScene } from "./scene.js?v=20261127-v3-curved-flows";
+import { zkfolOverview } from "./v3-scene.js?v=20261127-v3-curved-flows";
+import { retainOutflowHistory } from "./migration-flow.js?v=20261127-v3-curved-flows";
 
 const dom = {
   status: document.getElementById("data-status"),
   refresh: document.getElementById("refresh-data"),
   loading: document.getElementById("loading-screen"),
+  loadingMessage: document.getElementById("loading-message"),
+  loadingElapsed: document.getElementById("loading-elapsed"),
   walletSearch: document.getElementById("wallet-search"),
   walletSearchInput: document.getElementById("wallet-search-input"),
   walletSearchFeedback: document.getElementById("wallet-search-feedback"),
@@ -26,6 +30,11 @@ const dom = {
   viewButtons: [...document.querySelectorAll("[data-view]")],
   quoteButtons: [...document.querySelectorAll("[data-quote]")]
 };
+const zkfolDom = {
+  detailPanel: document.getElementById("zkfol-panel"), detailKicker: document.getElementById("zkfol-kicker"),
+  detailTitle: document.getElementById("zkfol-title"), detailDescription: document.getElementById("zkfol-description"),
+  detailMetrics: document.getElementById("zkfol-metrics"), detailLink: document.getElementById("zkfol-link")
+};
 
 let walletSearchFeedbackTimer = null;
 
@@ -38,6 +47,7 @@ const state = {
   selection: null,
   loading: false
 };
+let outflowLoading=false;
 
 const scene = new UniverseScene(document.getElementById("universe-canvas"), {
   onSelect: (selection) => {
@@ -138,7 +148,9 @@ function defaultSelection() {
   return {
     kicker: "MAXIMUM SUPPLY",
     title: "CULT",
-    description: "The complete maximum supply, with every unit of CULT represented exactly once.",
+    description: scene.supplyDisplayProjection?.excludedCultRaw && scene.supplyDisplayProjection.excludedCultRaw !== "0"
+      ? "The maximum CULT supply. The deployer's test CULT balance is excluded from the map."
+      : "The complete maximum supply, with every unit of CULT represented exactly once.",
     valueUsd: totalSupply * (data.market.cultUsd || 0),
     tokenAmount: totalSupply,
     tokenSymbol: "CULT",
@@ -184,15 +196,21 @@ function selectionForView(view) {
 }
 
 function renderSelection(selection = defaultSelection()) {
-  dom.detailPanel.hidden = false;
-  dom.detailKicker.textContent = selection.kicker || "DETAIL";
-  dom.detailTitle.textContent = selection.title || "Selection";
-  dom.detailDescription.textContent = selection.description || "";
+  renderPanel(selection.space === "zkfol" ? defaultSelection() : selection, dom);
+  renderPanel(selection.space === "zkfol" ? selection : zkfolOverview(state.data), zkfolDom);
+}
+
+function renderPanel(selection, target) {
+  target.detailPanel.hidden = false;
+  target.detailPanel.dataset.kind=selection.kind||"cluster";
+  target.detailKicker.textContent = selection.kicker || "DETAIL";
+  target.detailTitle.textContent = selection.title || "Selection";
+  target.detailDescription.textContent = selection.description || "";
   const metrics = [];
   if (selection.valueUsd !== undefined) metrics.push(["Value", quoteValue(selection.valueUsd)]);
   if (selection.tokenAmount !== undefined) metrics.push(["Balance", `${compactNumber(selection.tokenAmount)} ${selection.tokenSymbol || ""}`.trim()]);
   metrics.push(...(selection.metrics || []));
-  dom.detailMetrics.replaceChildren(...metrics.map(([label, value]) => {
+  target.detailMetrics.replaceChildren(...metrics.map(([label, value]) => {
     const row = document.createElement("div");
     const term = document.createElement("dt");
     const detail = document.createElement("dd");
@@ -201,18 +219,64 @@ function renderSelection(selection = defaultSelection()) {
     row.append(term, detail);
     return row;
   }));
+  const addRecords=(label,records,recipient=false)=>{
+    if(!records?.length)return;
+    const details=document.createElement("details");details.className="flow-records";
+    const summary=document.createElement("summary");summary.textContent=`${label} (${records.length})`;details.append(summary);
+    for(const record of records){
+      const link=document.createElement("a");link.target="_blank";link.rel="noopener noreferrer";
+      link.href=recipient?`${CONFIG.network.explorer}${record.address}`:`https://etherscan.io/tx/${record.hash}`;
+      link.textContent=recipient?`${record.address.slice(0,6)}…${record.address.slice(-4)} · ${quoteValue(record.valueUsd)}`
+        :`${compactNumber(Number(record.raw)/10**record.decimals,6)} ${record.symbol} → ${record.to.slice(0,6)}…${record.to.slice(-4)}`;
+      details.append(link);
+    }
+    target.detailMetrics.append(details);
+  };
+  addRecords("Recipients",selection.flowRecipients,true);
+  addRecords("Transactions",selection.flowTransactions);
+  addRecords("Awaiting classification",selection.flowReview);
+  if(selection.flowWarnings?.length){
+    const details=document.createElement("details");details.className="flow-records";
+    const summary=document.createElement("summary");summary.textContent="History availability";details.append(summary);
+    for(const warning of selection.flowWarnings){const row=document.createElement("p");row.textContent=warning;details.append(row);}
+    target.detailMetrics.append(details);
+  }
+  if(selection.kind==="outflow-aggregate"){
+    const retry=document.createElement("button");retry.type="button";retry.className="quiet-button";
+    retry.textContent=outflowLoading?"Reading history…":"Reload history";retry.disabled=outflowLoading||state.loading;
+    retry.addEventListener("click",retryOutflowHistory);target.detailMetrics.append(retry);
+  }
   const explorerUrl = selection.explorerUrl
     || (selection.address && window.ethers?.utils?.isAddress(selection.address)
       ? `${CONFIG.network.explorer}${selection.address}`
       : null);
   if (explorerUrl) {
-    dom.detailLink.href = explorerUrl;
-    dom.detailLink.textContent = selection.linkLabel || "Open source ↗";
-    dom.detailLink.hidden = false;
+    target.detailLink.href = explorerUrl;
+    target.detailLink.textContent = selection.linkLabel || "Open source ↗";
+    target.detailLink.hidden = false;
   } else {
-    dom.detailLink.hidden = true;
-    dom.detailLink.removeAttribute("href");
+    target.detailLink.hidden = true;
+    target.detailLink.removeAttribute("href");
   }
+}
+
+async function retryOutflowHistory(){
+  if(outflowLoading||state.loading)return;
+  outflowLoading=true;renderSelection(state.selection||undefined);
+  try{
+    const next=await reloadMigrationOutflow({blockTag:state.data.blockTag,market:state.data.market});
+    state.data={...state.data,outflow:retainOutflowHistory(state.data.outflow,next,state.data.market),
+      warnings:state.data.warnings.filter(message=>!message.startsWith("Migration outflow"))};
+    if(!state.data.outflow.complete)state.data.warnings.push("Migration outflow history is partial; inspect the Outflow card");
+    if(state.data.outflow.review?.length)state.data.warnings.push(`Migration outflow: ${state.data.outflow.review.length} contract payments await classification`);
+    if(state.data.outflow.totals.length&&!state.data.outflow.valuationComplete)state.data.warnings.push("Migration outflow: some asset prices are unavailable");
+    scene.build(state.data);
+    applySceneVisualMode();
+    if(scene.outflowVisual){scene.selectObject(scene.outflowVisual.mesh);scene.fastRotateTo(scene.outflowVisual.position);}
+    updateStatus(state.data);
+  }catch(error){
+    state.data.warnings.push(`Migration outflow: ${error.message}`);updateStatus(state.data);
+  }finally{outflowLoading=false;renderSelection(state.selection||undefined);}
 }
 
 function setVisualModeActive(mode) {
@@ -250,8 +314,12 @@ function showGroupFocus(group) {
   state.focusGroup = group;
   scene.setGroupFocus(group);
   state.selection = null;
+  if(group==="outflow"&&scene.outflowVisual){
+    scene.selectObject(scene.outflowVisual.mesh);
+    scene.fastRotateTo(scene.outflowVisual.position);
+  }
   setVisualModeActive("group");
-  renderSelection();
+  renderSelection(state.selection||undefined);
 }
 
 function applySceneVisualMode() {
@@ -274,17 +342,45 @@ function updateLabels(positions) {
 
 function updateStatus(data) {
   dom.status.classList.remove("is-live", "is-partial");
-  const complete = data.completeness.complete
+  const cultComplete = data.completeness.complete
     ?? (Boolean(data.completeness.cult.allPagesLoaded) && Boolean(data.completeness.dcult.allPagesLoaded));
-  if (data.warnings.length || !complete) {
+  const zkfolComplete = Boolean(data.zkfol?.available && data.zkfol.completeness?.complete);
+  const complete = cultComplete && zkfolComplete;
+  const portfolio = data.portfolio;
+  const references = portfolio?.references || [];
+  const portfolioSummary = portfolio ? [
+    `Portfolio: ${references.filter((row) => row.valueUsd > 0).length} / ${portfolio.configuredCount ?? references.length} positions valued`,
+    ...references.filter((row) => !(row.valueUsd > 0)).map((row) => `${row.label}: ${row.valuationStatus === "empty" ? "no current balance" : row.valuationStatus === "unpriced" ? "balance loaded; price unavailable" : "balance data unavailable"}`)
+  ].join("\n") : null;
+  const portfolioButton = dom.groupButtons.find((button) => button.dataset.focusGroup === "portfolio");
+  if (portfolioButton) portfolioButton.title = portfolioSummary || "Portfolio data unavailable";
+  const flow=data.outflow;
+  const outflowSummary=flow?.totals?.length
+    ? `Outflow: ${flow.totals.map(asset=>`${compactNumber(asset.amount,4)} ${asset.symbol}`).join(" · ")}${flow.complete?"":" · partial history"}`
+    : "Outflow history unavailable — select Outflow for details";
+  const outflowButton=dom.groupButtons.find(button=>button.dataset.focusGroup==="outflow");
+  if(outflowButton)outflowButton.title=outflowSummary;
+  const relaxedLayout = scene.supplyPacking?.stats.constraintFallbackUsed === true;
+  if (data.warnings.length || !complete || portfolio?.complete === false || relaxedLayout || data.refreshFailure) {
     dom.status.classList.add("is-partial");
-    const label = complete ? "Live data with warnings" : "Partial data";
+    const label = data.refreshFailure ? "Previous data; refresh failed" : complete
+      ? relaxedLayout ? "Live data with relaxed layout" : "Live data with warnings"
+      : "Partial data";
     dom.status.setAttribute("aria-label", label);
-    dom.status.title = label;
+    dom.status.title = [
+      label,
+      portfolioSummary,
+      outflowSummary,
+      data.refreshFailure,
+      relaxedLayout ? scene.supplyPacking?.stats.probeFallbackUsed
+        ? "Colour grouping was simplified so all loaded wallets stay visible. Balances and bubble sizes are unchanged."
+        : "Strict shell/contact layout rules were relaxed. Holder amounts and sizes are unchanged." : null,
+      ...data.warnings
+    ].filter(Boolean).join("\n");
   } else {
     dom.status.classList.add("is-live");
     dom.status.setAttribute("aria-label", "Live data");
-    dom.status.title = "Live data";
+    dom.status.title = ["Live data", portfolioSummary,outflowSummary].filter(Boolean).join("\n");
   }
 }
 
@@ -321,6 +417,11 @@ function updateBrandSupply(data) {
     minimumFractionDigits: 3,
     maximumFractionDigits: 3
   })} T`;
+  const zkfolTotal = document.getElementById("zkfol-supply-total");
+  if (zkfolTotal) zkfolTotal.textContent = data.zkfol?.available
+    ? `${data.zkfol.token.totalSupply >= 1e12
+      ? `${(Math.floor(data.zkfol.token.totalSupply / 1e9) / 1000).toLocaleString("en-CH", { minimumFractionDigits: 3, maximumFractionDigits: 3 })} T`
+      : compactNumber(data.zkfol.token.totalSupply, 3)} supply` : "Data unavailable";
 }
 
 async function refresh() {
@@ -329,8 +430,26 @@ async function refresh() {
   dom.refresh.disabled = true;
   dom.loading.classList.remove("is-hidden");
   dom.status.classList.remove("is-live", "is-partial");
+  const previousData = state.data;
+  const hasPreviousData = Number(previousData.tokens.cult.totalSupply) > 0;
+  const startedAt = Date.now();
+  const onProgress = (message) => {
+    dom.loadingMessage.textContent = message;
+    dom.status.title = message;
+    dom.status.setAttribute("aria-label", message);
+  };
+  onProgress("Connecting to data sources...");
+  dom.loadingElapsed.textContent = "";
+  const elapsedTimer = window.setInterval(() => {
+    dom.loadingElapsed.textContent = `${Math.floor((Date.now() - startedAt) / 1000)}s elapsed. Large holder lists can take several minutes.`;
+  }, 1000);
   try {
-    const data = await loadUniverseData();
+    const data = await loadUniverseData({ onProgress });
+    if(previousData.outflow?.available&&!data.outflow?.complete){
+      data.outflow=retainOutflowHistory(previousData.outflow,data.outflow,data.market);
+    }
+    onProgress("Building the 3D layout...");
+    await new Promise((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
     state.data = data;
     scene.build(data);
     updateCuratedFilters();
@@ -341,8 +460,10 @@ async function refresh() {
     updateStatus(data);
   } catch (error) {
     console.error("Universe data load failed", error);
-    state.data = fallbackUniverseData();
-    state.data.warnings = [error.message || "Live data could not be loaded"];
+    state.data = hasPreviousData
+      ? { ...previousData, refreshFailure: error.message || "Live refresh failed" }
+      : fallbackUniverseData();
+    if (!hasPreviousData) state.data.warnings = [error.message || "Live data could not be loaded"];
     scene.build(state.data);
     updateCuratedFilters();
     updateBrandSupply(state.data);
@@ -350,11 +471,12 @@ async function refresh() {
     applySceneVisualMode();
     updateStatus(state.data);
   } finally {
+    window.clearInterval(elapsedTimer);
     state.selection = null;
-    renderSelection();
     state.loading = false;
     dom.refresh.disabled = false;
     dom.loading.classList.add("is-hidden");
+    renderSelection();
   }
 }
 
@@ -394,6 +516,12 @@ dom.detailClose.addEventListener("click", () => {
   state.selection = null;
   setVisualModeActive(state.visualMode);
   dom.detailPanel.hidden = true;
+});
+document.getElementById("zkfol-close").addEventListener("click", () => {
+  if (state.selection?.space === "zkfol") {
+    scene.clearSelection(); state.selection = null; setVisualModeActive(state.visualMode);
+  }
+  zkfolDom.detailPanel.hidden = true;
 });
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {

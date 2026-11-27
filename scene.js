@@ -1,8 +1,10 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { CONFIG } from "./config.js?v=20260829-burn-arrows-total";
-import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20260829-burn-arrows-total";
-import { packSpheres } from "./supply-packing.js?v=20260828-dark-hub";
+import { CONFIG } from "./config.js?v=20261127-v3-curved-flows";
+import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261127-v3-curved-flows";
+import { packSpheres } from "./supply-packing.js?v=20261127-v3-curved-flows";
+import { addV3Space } from "./v3-scene.js?v=20261127-v3-curved-flows";
+import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection } from "./v3-model.js?v=20261127-v3-curved-flows";
 
 const COLORS = Object.freeze({
   cult: 0xff5252,
@@ -361,7 +363,9 @@ function makeShellMaterial(color, opacity) {
   return new THREE.ShaderMaterial({
     uniforms: {
       shellColor: { value: new THREE.Color(color) },
-      shellOpacity: { value: opacity }
+      shellOpacity: { value: opacity },
+      shellFill: { value: 0.12 },
+      shellRimPower: { value: 2.35 }
     },
     vertexShader: `
       varying vec3 vNormalView;
@@ -376,11 +380,13 @@ function makeShellMaterial(color, opacity) {
     fragmentShader: `
       uniform vec3 shellColor;
       uniform float shellOpacity;
+      uniform float shellFill;
+      uniform float shellRimPower;
       varying vec3 vNormalView;
       varying vec3 vViewDirection;
       void main() {
-        float rim = pow(1.0 - abs(dot(vNormalView, vViewDirection)), 2.35);
-        float alpha = shellOpacity * (0.12 + rim * 0.88);
+        float rim = pow(1.0 - abs(dot(vNormalView, vViewDirection)), shellRimPower);
+        float alpha = shellOpacity * mix(shellFill, 1.0, rim);
         gl_FragColor = vec4(shellColor, alpha);
       }
     `,
@@ -606,6 +612,10 @@ export class UniverseScene {
     this.expandedObjects = [];
     this.expandedLabels = {};
     this.supplyGroup = null;
+    this.zkfolModel = null;
+    this.mergedWalletHits = new Map();
+    this.zkfolPacking = null;
+    this.outflowVisual = null;
     this.supplyLabels = {};
     this.groupFocusAnchors = new Map();
     this.focusGroupCounts = new Map();
@@ -765,8 +775,13 @@ export class UniverseScene {
     };
     this.expandedObjects = [...this.root.children];
     const supplyLayout = this.addSupplyOverview(data);
-    this.layout.supplyCenter = supplyLayout.center;
-    this.layout.supplyRadius = supplyLayout.radius;
+    const v3Layout = addV3Space(this, data, supplyLayout);
+    this.layout.cultSupplyCenter = supplyLayout.center;
+    this.layout.cultSupplyRadius = supplyLayout.shellRadius;
+    this.layout.zkfol = v3Layout;
+    this.layout.supplyCenter = v3Layout?.center || supplyLayout.center;
+    this.layout.supplyRadius = v3Layout?.radius || supplyLayout.radius;
+    this.controls.maxDistance = Math.max(68, this.layout.supplyRadius * 5);
     this.supplyLabels = {};
     this.labels = this.supplyLabels;
     this.focus("dao", true);
@@ -801,7 +816,7 @@ export class UniverseScene {
   }
 
   supplyFocusGroups(atom, governanceByAddress = new Map()) {
-    const groups = [this.supplyFocusGroup(atom)];
+    const groups = ["cult-space", this.supplyFocusGroup(atom)];
     if (atom.role === "pool") groups.push("pool");
     const address = String(atom.address || "").toLowerCase();
     const governance = address ? governanceByAddress.get(address) : null;
@@ -809,10 +824,23 @@ export class UniverseScene {
     if (governance?.eligible) groups.push("eligible");
     if (governance?.ready) groups.push("ready");
     groups.push(...curatedHolderGroups(address));
+    const definition = CONFIG.v3.wallets.find((row) => row.address === address);
+    if (definition) {
+      groups.push(definition.migration ? "migration" : "team");
+      if (definition.migrationRecipient) groups.push("migration");
+    }
+    if (atom.sharedZkfol > 0) groups.push("zkfol", "shared-v3");
     return [...new Set(groups)];
   }
 
   supplySelection(atom, data) {
+    const missingHolders = atom.role === "cult-supply-reserve" || atom.role === "dcult-holder-reserve";
+    if (missingHolders) return {
+      kind: "cluster", kicker: "HOLDER DATA INCOMPLETE", title: atom.label,
+      description: "This is the supply not yet assigned to loaded holder addresses. It is an accounting remainder, not an individual wallet. Refresh when the holder index is available.",
+      tokenAmount: atom.amount, tokenSymbol: "CULT", valueUsd: atom.amount * (data.market.cultUsd || 0),
+      metrics: [["Holder index", "Incomplete"], ["Accounting", "Unassigned supply / conserved"]]
+    };
     const visualCategory = this.supplyVisualCategory(atom);
     const burnAggregate = atom.role === "burn" && Array.isArray(atom.components);
     const unicryptBurn = atom.role === "unicrypt-burn";
@@ -848,16 +876,23 @@ export class UniverseScene {
       ...(governance?.eligible ? ["Eligible voter"] : []),
       ...(governance?.ready ? ["Ready voter"] : [])
     ];
+    const migrationRecipient = CONFIG.v3.wallets.find((wallet) => wallet.address === String(atom.address || "").toLowerCase())?.migrationRecipient;
     return {
       kind: "wallet",
-      kicker: copy[0],
+      kicker: migrationRecipient ? "MIGRATION CULT RECIPIENT" : copy[0],
       title: burnAggregate ? "Total Burn Aggregate" : atom.label || atom.id,
-      description: copy[1],
+      description: migrationRecipient
+        ? "CULT withdrawal recipient for the migration. The full CULT balance remains visible independently of zkFOL."
+        : copy[1],
       address: burnAggregate ? undefined : atom.address || undefined,
       valueUsd: atom.amount * (data.market.cultUsd || 0),
       tokenAmount: atom.amount,
       tokenSymbol: "CULT",
       metrics: [
+        ...(() => {
+          const definition = CONFIG.v3.wallets.find((row) => row.address === String(atom.address || "").toLowerCase());
+          return definition ? [["Wallet roles", definition.roles.join(" · ")]] : [];
+        })(),
         ...(burnAggregate
           ? atom.components.map((component) => [
             component.role === "unicrypt-burn" || component.type === "unicrypt-unclaimable-lock"
@@ -907,32 +942,45 @@ export class UniverseScene {
   addSupplyOverview(data) {
     const ledgerModel = buildSupplyAtoms(data);
     const model = buildSupplyPackingAtoms(ledgerModel, data);
+    const display = cultDisplayProjection(model, CONFIG.v3);
+    this.supplyDisplayProjection = display;
     const total = Math.max(model.total, 1);
     const theoreticalRadius = 7.6;
     const minimumDisplayRadius = 0.024;
     const burnAtoms = model.atoms
       .filter((atom) => atom.role === "burn")
       .sort((first, second) => Number(second.amount || 0) - Number(first.amount || 0));
-    const unicryptAtoms = model.atoms
-      .filter((atom) => atom.unicryptActive)
-      .sort((first, second) => Number(second.amount || 0) - Number(first.amount || 0));
     const burnAggregateId = burnAtoms[0]?.id ?? null;
-    const unicryptAnchorId = unicryptAtoms[0]?.id ?? null;
-    const input = model.atoms.map((atom) => ({
+    let unicryptAnchorId = null;
+    const recipientAddress = CONFIG.v3.wallets.find((wallet) => wallet.migrationRecipient)?.address;
+    const recipientAtom = model.atoms.find((atom) => String(atom.address || "").toLowerCase() === recipientAddress);
+    const migrationAtom = model.atoms.find((atom) => String(atom.address || "").toLowerCase() === CONFIG.v3.migration);
+    const migrationPair = recipientAtom && migrationAtom ? [recipientAtom, migrationAtom] : [];
+    const migrationPairIds = new Set(migrationPair.map((atom) => atom.id));
+    const contactFirst = [...migrationPair].sort((a, b) => b.amount - a.amount || a.id.localeCompare(b.id))[0];
+    const sharedZk = new Map(data.zkfol?.available ? buildZkfolSupply(data.zkfol,CONFIG.v3).atoms
+      .filter(row=>row.address&&row.role==="holder"&&!CONFIG.v3.wallets.find(wallet=>wallet.address===row.address.toLowerCase())?.migrationRecipient)
+      .map(row=>[row.address.toLowerCase(),row]) : []);
+    const sharedAssigned = new Set();
+    const input = display.atoms.map((atom) => ({
       ...atom,
+      sharedZkfol: atom.address && !sharedAssigned.has(atom.address.toLowerCase()) && !["burn","pool","treasury","unicrypt-claim","unicrypt-burn"].includes(atom.role)
+        ? (sharedAssigned.add(atom.address.toLowerCase()),sharedZk.get(atom.address.toLowerCase())?.amount||0) : 0,
       radius: Math.max(minimumDisplayRadius, theoreticalRadius * Math.cbrt(Math.max(0, atom.amount) / total)),
-      clusterKey: atom.unicryptActive
+      clusterKey: migrationPairIds.has(atom.id)
+        ? "migration-cult"
+        : atom.unicryptActive
         ? "unicrypt"
         : atom.category === "mixed" ? "dcult" : this.supplyVisualCategory(atom),
       surfacePriority: atom.role === "pool"
         ? 100
-        : atom.id === unicryptAnchorId
-          ? 55
+        : migrationPairIds.has(atom.id)
+          ? 60
           : 0,
       // One outer anchor makes the curated Unicrypt identities readable as a
       // boundary sub-cluster; its followers still choose the densest local
       // same-colour gaps instead of spreading into a shell-hugging band.
-      outerClusterBias: atom.id === unicryptAnchorId ? 1 : 0,
+      outerClusterBias: 0,
       surfaceAperture: atom.role === "pool" ? 0.12 : 0,
       surfaceApertureSoft: atom.role === "pool",
       // The volume-accurate total-burn aggregate and the CULT/WETH tangent
@@ -940,12 +988,18 @@ export class UniverseScene {
       // sole Unicrypt anchor also remains an exact outer landmark, with only a
       // soft preference for the shifted seam when that boundary is available.
       requiredShellContact: atom.id === burnAggregateId
+        || migrationPairIds.has(atom.id)
         || atom.role === "pool"
-        || atom.role === "treasury"
-        || atom.id === unicryptAnchorId,
-      requiredContactIds: atom.role === "pool" && burnAggregateId
+        || atom.role === "treasury",
+      // V3 reserves outer migration docks using the compact sizing radius.
+      // The Burn/Pool axis stays antipodal; its internal gap may open rather
+      // than shrinking the entire shell to their two-radius tangent sum.
+      requiredContactIds: atom.role === "pool" && burnAggregateId && migrationPairIds.size === 0
         ? [burnAggregateId]
-        : [],
+        : migrationPairIds.has(atom.id)
+          ? atom.id !== contactFirst.id ? [contactFirst.id]
+            : burnAggregateId && burnAggregateId !== atom.id ? [burnAggregateId] : []
+          : [],
       requiredOppositeShellContactId: atom.role === "pool" && burnAggregateId
         ? burnAggregateId
         : null,
@@ -961,11 +1015,28 @@ export class UniverseScene {
         ? -1
         : atom.role === "pool"
           ? 1
-          : atom.role === "treasury" || atom.id === unicryptAnchorId
+          : atom.role === "treasury"
             ? 0
             : undefined,
       requiredContactClusters: atom.role === "treasury" ? ["cult", "dcult"] : []
     }));
+    input.forEach(item=>{
+      if(!(item.sharedZkfol>0))return;
+      const cultValue=Number(item.cult||0)*(data.market.cultUsd||0);
+      const dcultValue=Number(item.dcultClaim||0)*(data.market.cultUsd||0);
+      const zkValue=item.sharedZkfol*(data.zkfol.unitUsd||0);
+      item.sharedPrimary=zkValue>Math.max(cultValue,dcultValue)?"zkfol":dcultValue>cultValue?"dcult":item.unicryptActive?"unicrypt":"cult";
+      if(data.market.cultUsd>0&&data.zkfol.unitUsd>0)item.radius=Math.max(minimumDisplayRadius,theoreticalRadius*Math.cbrt((item.amount+zkValue/data.market.cultUsd)/total));
+      item.surfacePriority=Math.max(item.surfacePriority,35);
+    });
+    const unicryptAnchor = selectSurfaceAnchor(input.filter((item) => item.unicryptActive));
+    if (unicryptAnchor) {
+      unicryptAnchorId = unicryptAnchor.id;
+      unicryptAnchor.surfacePriority = Math.max(unicryptAnchor.surfacePriority, 55);
+      unicryptAnchor.outerClusterBias = 1;
+      unicryptAnchor.requiredShellContact = true;
+      unicryptAnchor.hemispherePreference = 0;
+    }
     const packing = packSpheres(input, {
       seed: `cult-max-supply:${data.blockTag || "fallback"}`,
       gap: 0,
@@ -989,6 +1060,7 @@ export class UniverseScene {
       hemispherePreferenceBandRatio: 1,
       recenter: true,
       verify: true,
+      constraintFallback: true,
       surfaceBandRatio: 0.012
     });
     // Camera-facing presentation is a rigid rotation of the completed packing,
@@ -1195,6 +1267,14 @@ export class UniverseScene {
         }
       }
     }
+    if (migrationAtom && recipientAtom) {
+      const dock = dockMigrationPair(packing.items,migrationAtom.id,recipientAtom.id,packing.center,Math.max(4.2,packing.radius));
+      if(dock){
+        packing.items.find(row=>row.id===migrationAtom.id).position=dock.migration;
+        packing.items.find(row=>row.id===recipientAtom.id).position=dock.recipient;
+      }
+      packing.stats.migrationPairDocked=Boolean(dock);
+    }
     const group = new THREE.Group();
     group.name = "cult-max-supply";
     this.root.add(group);
@@ -1212,7 +1292,9 @@ export class UniverseScene {
       kind: "cluster",
       kicker: "MAXIMUM SUPPLY",
       title: "CULT",
-      description: "The complete maximum supply, with every unit of CULT represented exactly once.",
+      description: display.excludedCultRaw === "0"
+        ? "The complete maximum supply, with every unit of CULT represented exactly once."
+        : "The maximum CULT supply. The deployer's test CULT balance is excluded from the map.",
       valueUsd: model.total * (data.market.cultUsd || 0),
       tokenAmount: model.total,
       tokenSymbol: "CULT",
@@ -1231,11 +1313,13 @@ export class UniverseScene {
       selection: shellSelection,
       parent: group
     });
+    group.children[group.children.length - 1].userData.focusGroups = ["cult-space"];
 
     const styles = {
       cult: { color: COLORS.cult, opacity: 0.88, emissive: 0.075 },
       dcult: { color: COLORS.dcult, opacity: 0.9, emissive: 0.085 },
       mixed: { color: COLORS.mixed, selectionColor: COLORS.mixedMarker, opacity: 0.92, emissive: 0.11 },
+      zkfol: { color: 0xa28aff, opacity: 0.9, emissive: 0.1 },
       burn: { color: COLORS.burn, opacity: 1, emissive: BURN_VISUAL.solidEmissive },
       treasury: { color: COLORS.treasury, opacity: 0.96, emissive: 0.2 },
       pool: { color: COLORS.poolCult, opacity: 0.94, emissive: 0.14 },
@@ -1250,7 +1334,7 @@ export class UniverseScene {
     const supplyRows = [];
     const detailedThreshold = Math.max(0.34, radius * 0.052);
     packing.items.forEach((item) => {
-      const visualCategory = this.supplyVisualCategory(item);
+      const visualCategory = item.sharedPrimary || this.supplyVisualCategory(item);
       const row = {
         item,
         visualCategory,
@@ -1259,7 +1343,8 @@ export class UniverseScene {
         selection: this.supplySelection(item, data)
       };
       supplyRows.push(row);
-      if (item.radius >= detailedThreshold || item.surfacePriority > 0) detailed.push(row);
+      if (item.radius >= detailedThreshold || item.surfacePriority > 0
+        || item.role === "cult-supply-reserve" || item.role === "dcult-holder-reserve") detailed.push(row);
       else {
         const batchKey = `${visualCategory}:${row.focusGroups.slice().sort().join("+")}`;
         if (!instanced.has(batchKey)) {
@@ -1282,11 +1367,19 @@ export class UniverseScene {
       mesh.position.copy(row.position);
       mesh.scale.setScalar(row.item.radius);
       mesh.userData.selection = row.selection;
-      mesh.userData.selectionColor = row.item.unicryptActive
+      mesh.userData.supplyAtomId = row.item.id;
+      mesh.userData.selectionColor = row.item.sharedPrimary ? style.color : row.item.unicryptActive
         ? COLORS.unicrypt
         : style.selectionColor ?? style.color;
       mesh.userData.focusGroups = row.focusGroups;
       if (isInactiveAggregate) mesh.userData.nestedPickContainer = row.item.id;
+      if (row.item.role === "cult-supply-reserve" || row.item.role === "dcult-holder-reserve") {
+        mesh.material.opacity = 0.06;
+        mesh.material.transparent = true;
+        mesh.material.depthWrite = false;
+        mesh.material.emissiveIntensity = 0.025;
+        mesh.userData.keepTransparency = true;
+      }
       this.interactive.push(mesh);
       group.add(mesh);
       detailedMeshes.set(row.item.id, mesh);
@@ -1397,6 +1490,7 @@ export class UniverseScene {
       mesh.instanceMatrix.needsUpdate = true;
       mesh.computeBoundingSphere();
       mesh.userData.instanceSelections = rows.map((row) => row.selection);
+      mesh.userData.instanceAtomIds = rows.map((row) => row.item.id);
       mesh.userData.instanceVisuals = rows.map((row) => ({ position: row.position.clone(), radius: row.item.radius }));
       mesh.userData.instanceColor = style.selectionColor ?? style.color;
       mesh.userData.category = `supply-${visualCategory}`;
@@ -1409,10 +1503,11 @@ export class UniverseScene {
     const poolItem = packing.items.find((item) => item.role === "pool");
     const poolCultMesh = poolItem ? detailedMeshes.get(poolItem.id) : null;
     let poolFocusAnchor = null;
+    let poolExterior = null;
     let framingRadius = radius;
     if (poolItem && poolCultMesh && Number(data.pool?.wethAmount || 0) > 0) {
       const poolPosition = new THREE.Vector3(poolItem.position.x, poolItem.position.y, poolItem.position.z);
-      const outward = poolItem.apertureDirection
+      const outward = poolItem.apertureDirection && !packing.stats.constraintFallbackUsed
         ? new THREE.Vector3(
           poolItem.apertureDirection.x,
           poolItem.apertureDirection.y,
@@ -1433,8 +1528,14 @@ export class UniverseScene {
       );
       const wethPosition = poolPosition.clone().addScaledVector(
         outward,
-        poolItem.radius + wethRadius + shellPadding
+        packing.stats.constraintFallbackUsed
+          ? Math.max(
+            poolItem.radius + wethRadius + shellPadding,
+            radius - center.distanceTo(poolPosition) + wethRadius
+          )
+          : poolItem.radius + wethRadius + shellPadding
       );
+      poolExterior = { position:wethPosition.clone(), radius:wethRadius };
       poolFocusAnchor = poolPosition.clone().lerp(wethPosition, 0.5);
       const wethMesh = new THREE.Mesh(
         makeSphereGeometry(1, "high"),
@@ -1456,8 +1557,8 @@ export class UniverseScene {
         ]
       };
       const pairVisuals = [
-        { position: poolPosition.clone(), radius: poolItem.radius, color: COLORS.shared },
-        { position: wethPosition.clone(), radius: wethRadius, color: COLORS.shared }
+        { position: poolPosition.clone(), radius: poolItem.radius, color: COLORS.poolCult },
+        { position: wethPosition.clone(), radius: wethRadius, color: COLORS.eth }
       ];
       poolCultMesh.userData.selection = poolSelection;
       poolCultMesh.userData.focusGroups = ["cult", "pool"];
@@ -1534,6 +1635,7 @@ export class UniverseScene {
       center,
       radius: framingRadius,
       shellRadius: radius,
+      poolExterior,
       label: center.clone().add(new THREE.Vector3(0, radius * 0.83, 0)),
       unicryptLabel: null
     };
@@ -2092,8 +2194,8 @@ export class UniverseScene {
     ethSphere.userData.selection = selection;
     ethSphere.userData.selectionColor = COLORS.eth;
     const selectionGroupVisuals = [
-      { position: pair.cultPosition.clone(), radius: pair.cultRadius, color: COLORS.shared },
-      { position: pair.ethPosition.clone(), radius: pair.ethRadius, color: COLORS.shared }
+      { position: pair.cultPosition.clone(), radius: pair.cultRadius, color: COLORS.poolCult },
+      { position: pair.ethPosition.clone(), radius: pair.ethRadius, color: COLORS.eth }
     ];
     cultSphere.userData.selectionGroupVisuals = selectionGroupVisuals;
     ethSphere.userData.selectionGroupVisuals = selectionGroupVisuals;
@@ -2340,22 +2442,36 @@ export class UniverseScene {
         ? COLORS.portfolio
         : focusGroups.includes("treasury")
           ? COLORS.treasury
-          : focusGroups.includes("burn") ? COLORS.burn : 0xffffff;
-      const groupedVisuals = object.userData.selectionGroupVisuals;
+          : focusGroups.includes("burn") || focusGroups.includes("zkfol-burn") ? COLORS.burn : 0xffffff;
+      const groupedVisuals = Number.isInteger(hit.instanceId)
+        ? object.userData.instanceGroupVisuals?.[hit.instanceId]
+        : object.userData.selectionGroupVisuals;
       if (groupedVisuals?.length) {
         const glowGroup = new THREE.Group();
+        const fillGroup = new THREE.Group();
         glowGroup.userData.glowMeshes = [];
         groupedVisuals.forEach((visual) => {
+          const fill = new THREE.Mesh(makeSphereGeometry(1, "high"), makeNodeMaterial(visual.color, { opacity: 1, emissive: 0.6 }));
+          fill.position.copy(visual.position);
+          fill.scale.setScalar(visual.radius);
+          fill.material.depthTest = false;
+          fill.material.depthWrite = false;
+          // Draw after the translucent scene as well as after opaque objects.
+          fill.material.transparent = true;
+          fill.renderOrder = 7;
+          fillGroup.add(fill);
           const glow = new THREE.Mesh(makeSphereGeometry(1, "high"), makeGlowMaterial(glowColor));
           glow.position.copy(visual.position);
-          glow.userData.baseRadius = Math.max(0.12, visual.radius * 1.13);
+          glow.userData.baseRadius = Math.max(0.12, visual.radius * 1.075);
           glow.scale.setScalar(glow.userData.baseRadius);
           glow.renderOrder = 8;
           glowGroup.userData.glowMeshes.push(glow);
           glowGroup.add(glow);
         });
         this.selectionHalo = glowGroup;
+        this.selectionFill = fillGroup;
         this.root.add(glowGroup);
+        this.root.add(fillGroup);
       } else {
         let center;
         let radius;
@@ -2383,7 +2499,7 @@ export class UniverseScene {
             ?? 0xffffff;
           const colorPair = Number.isInteger(hit.instanceId) ? object.userData.instanceColorPair : null;
           const canShowSolidSelection = !object.userData.nestedPickContainer
-            && !object.userData.nestedPickRim;
+            && !object.userData.nestedPickRim && !object.userData.keepTransparency;
           if (canShowSolidSelection) {
             const fillMaterial = makeNodeMaterial(colorPair?.[0] ?? color, {
               opacity: 1,
@@ -2391,6 +2507,7 @@ export class UniverseScene {
             });
             fillMaterial.depthTest = false;
             fillMaterial.depthWrite = false;
+            fillMaterial.transparent = true;
             this.selectionFill = new THREE.Mesh(makeSphereGeometry(1, "high"), fillMaterial);
             this.selectionFill.position.copy(center);
             this.selectionFill.scale.setScalar(radius);
@@ -2460,6 +2577,11 @@ export class UniverseScene {
   addressHit(address) {
     const normalized = String(address || "").trim().toLowerCase();
     if (!normalized) return null;
+    const flowTarget = this.interactive.find((object) => object.userData.selection?.kind === "flow-target"
+      && String(object.userData.selection.address || "").toLowerCase() === normalized && this.isEffectivelyVisible(object));
+    if (flowTarget) return { object: flowTarget, instanceId: null, distance: 0 };
+    const merged=this.mergedWalletHits?.get(normalized);
+    if(merged&&this.isEffectivelyVisible(merged.object))return {...merged,distance:0};
     const matches = (selection) => {
       if (!selection) return false;
       if (String(selection.address || "").toLowerCase() === normalized) return true;
@@ -2508,18 +2630,26 @@ export class UniverseScene {
       ? this.interactive.filter((object) => object.userData.selection === selection)
       : []);
     if (hit?.object) selectedObjects.add(hit.object);
+    const roleGroups = ["team", "migration", "devAllocation"];
+    const roleSelection = Boolean(selection && [...selectedObjects].some((object) =>
+      !object.userData.independentRoleReference
+      && roleGroups.some((group) => object.userData.focusGroups?.includes(group))));
     const seenMaterials = new Set();
     this.supplyGroup.traverse((object) => {
       if (!object.material) return;
       const matchesGroup = focusGroup && object.userData.focusGroups?.includes(focusGroup);
+      const secondaryRole = roleSelection && !object.userData.independentRoleReference
+        && roleGroups.some((group) => object.userData.focusGroups?.includes(group));
       // A regular selected sphere remains fully lit. An instanced batch must
       // dim as one draw call; its selected wallet stays explicit via the halo.
-      if (selectedObjects.has(object) && !object.isInstancedMesh) return;
+      if ((selectedObjects.has(object) && !object.isInstancedMesh)
+        || (selection && object.userData.connectionSelections?.includes(selection))) return;
       const materials = Array.isArray(object.material) ? object.material : [object.material];
       materials.forEach((material) => {
         if (seenMaterials.has(material)) return;
         seenMaterials.add(material);
         const state = {
+          object,
           material,
           opacity: material.opacity,
           transparent: material.transparent,
@@ -2529,7 +2659,19 @@ export class UniverseScene {
           shellOpacity: material.uniforms?.shellOpacity?.value
         };
         this.selectionFocusMaterials.push(state);
-        if (matchesGroup && object.userData.nestedPickContainer) {
+        object.userData.secondaryRoleHighlight = Boolean(secondaryRole);
+        if (secondaryRole) {
+          if (state.shellOpacity != null) {
+            material.uniforms.shellOpacity.value = state.shellOpacity * 0.18;
+          } else {
+            if (Number.isFinite(state.emissiveIntensity)) material.emissiveIntensity = Math.max(0.02,state.emissiveIntensity*0.28);
+            material.opacity = Math.min(state.opacity,0.28);
+            material.transparent = true;
+            material.depthWrite = false;
+          }
+        } else if (!selection && !focusGroup && object.userData.roleShimmer && state.shellOpacity != null) {
+          material.uniforms.shellOpacity.value = state.shellOpacity * 0.65;
+        } else if (matchesGroup && (object.userData.nestedPickContainer || object.userData.keepTransparency)) {
           // The Burn aggregate is also the transparent container for its
           // non-duplicating inner breakdown. Never turn that envelope solid
           // during Burn focus or it obscures the component bubbles.
@@ -2572,6 +2714,7 @@ export class UniverseScene {
   restoreSelectionFocus() {
     this.selectionFocusMaterials.forEach((state) => {
       const { material } = state;
+      if(state.object)state.object.userData.secondaryRoleHighlight=false;
       if (state.shellOpacity != null && material.uniforms?.shellOpacity) {
         material.uniforms.shellOpacity.value = state.shellOpacity;
       }
@@ -2611,7 +2754,9 @@ export class UniverseScene {
   anchorForHit(hit) {
     const object = hit?.object;
     if (!object) return null;
-    const groupedVisuals = object.userData.selectionGroupVisuals;
+    const groupedVisuals = Number.isInteger(hit.instanceId)
+      ? object.userData.instanceGroupVisuals?.[hit.instanceId]
+      : object.userData.selectionGroupVisuals;
     if (groupedVisuals?.length) {
       return groupedVisuals
         .reduce((sum, visual) => sum.add(visual.position), new THREE.Vector3())
@@ -2663,13 +2808,13 @@ export class UniverseScene {
     this.selectionTarget = null;
     if (this.selectionFill) {
       this.root.remove(this.selectionFill);
-      this.selectionFill.geometry?.dispose();
-      if (this.selectionFill.material) {
-        const materials = Array.isArray(this.selectionFill.material)
-          ? this.selectionFill.material
-          : [this.selectionFill.material];
-        materials.forEach((material) => material.dispose());
-      }
+      this.selectionFill.traverse((object) => {
+        object.geometry?.dispose();
+        if (object.material) {
+          const materials = Array.isArray(object.material) ? object.material : [object.material];
+          materials.forEach((material) => material.dispose());
+        }
+      });
       this.selectionFill = null;
     }
     if (this.selectionHalo) {

@@ -30,6 +30,11 @@ export const CONFIG = Object.freeze({
       address: "0x57e114B691Db790C35207b2e685D4A43181e6061",
       symbol: "ENA",
       coingeckoId: "ethena"
+    }),
+    zkfol: Object.freeze({
+      address: "0x660ef3737ca6bf60a192b6561b1d246a98fbe587",
+      symbol: "zkFOL",
+      decimals: 18
     })
   }),
   protocol: Object.freeze({
@@ -60,6 +65,25 @@ export const CONFIG = Object.freeze({
     multicall3: "0xcA11bde05977b3631167028862bE2a173976CA11",
     uniswapV3PositionManager: "0xC36442b4a4522E871399CD717aBDD847Ab11FE88",
     uniswapV3Factory: "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+  }),
+  v3: Object.freeze({
+    pool: "0x636e7a2b71f832c257d14b47b4326a4cbdaeb2d5",
+    migration: "0xc0056cca2cd8a9891d411457c4cf8aa14931ade3",
+    flowTarget: "0xed9ab5bc05a0152b9dc2f7902e8369af7bc18771",
+    burns: Object.freeze(["0x000000000000000000000000000000000000dead"]),
+    wallets: Object.freeze([
+      Object.freeze({ address: "0xc0056cca2cd8a9891d411457c4cf8aa14931ade3", label: "Migration contract", roles: ["Migration"], migration: true }),
+      Object.freeze({ address: "0x254d9ba168d7deae34c0007b2a148e1b4bc4f1f5", label: "Deployer / team signer", roles: ["Deployer", "Team signer"], externalReference: true, excludeCultTestBalance: true }),
+      Object.freeze({ address: "0x81fd28fdde64c358f719861c418e04f1a4159258", label: "Team · 4% LP tax recipient", roles: ["Team multisig · 2/2", "Tax source: zkFOL / WETH pool"], taxRecipient: true, externalReference: true }),
+      Object.freeze({ address: "0x717869c941f2691af1338a8cade7690d0d846fce", label: "Migration CULT recipient", roles: ["Team signer", "CULT withdrawal recipient", "Migration-related CULT balance"], migrationRecipient: true, externalReference: true }),
+      Object.freeze({ address: "0x11be1aed2fd5399c9ce5f82dec6fe7b9d6de6b7a", label: "Team transfer wallet", roles: ["Team transfer"], externalReference: true })
+    ]),
+    balanceTokens: Object.freeze([
+      Object.freeze({ address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", symbol: "WETH", decimals: 18, priceKey: "ethUsd" }),
+      Object.freeze({ address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", symbol: "USDC", decimals: 6, priceKey: "usdcUsd" }),
+      Object.freeze({ address: "0xdac17f958d2ee523a2206206994597c13d831ec7", symbol: "USDT", decimals: 6, priceKey: "usdtUsd" }),
+      Object.freeze({ address: "0x6b175474e89094c44da98b954eedeac495271d0f", symbol: "DAI", decimals: 18, priceKey: "daiUsd" })
+    ])
   }),
   holderFilters: Object.freeze({
     preappointed: Object.freeze({
@@ -170,6 +194,7 @@ export const CONFIG = Object.freeze({
         id: "proposal-161",
         label: "XEN",
         proposal: "Proposal 161",
+        balanceTokens: Object.freeze(["0x06450dee7fd2fb8e39061434babcfc05599a6fb8"]),
         sources: Object.freeze([
           Object.freeze({ network: "ethereum", address: "0x2F177F79A078efbB8cC329b96dE4fE55f534A138" })
         ])
@@ -178,6 +203,7 @@ export const CONFIG = Object.freeze({
         id: "proposal-177",
         label: "Pepecoin",
         proposal: "Proposal 177",
+        balanceTokens: Object.freeze(["0xa9e8acf069c58aec8825542845fd754e41a9489a"]),
         sources: Object.freeze([
           Object.freeze({ network: "ethereum", address: "0x00737334C7662C04051044E18AfE9965C265f944" })
         ])
@@ -214,6 +240,7 @@ export const CONFIG = Object.freeze({
         id: "proposal-79",
         label: "Pot of Gold",
         proposal: "Proposal 79",
+        balanceTokens: Object.freeze(["0xf0f9d895aca5c8678f706fb8216fa22957685a13"]),
         sources: Object.freeze([
           Object.freeze({ network: "ethereum", address: "0x0114bE4D9D75Cc294331f1cf3bccAA0353c8c6b1" })
         ])
@@ -275,13 +302,15 @@ export const CONFIG = Object.freeze({
     })
   }),
   loading: Object.freeze({
+    // Request page size only; holder pagination and rendering have no wallet cap.
     legacyHolderPageSize: 10000,
     holderRequestTimeoutMs: 30000,
     onChainHolderSampleSize: 200,
     onChainChunkSize: 50,
     maxUniswapV3Positions: 24,
     requestTimeoutMs: 9000,
-    retryCount: 2
+    explorerRequestIntervalMs: 500,
+    retryCount: 3
   })
 });
 
