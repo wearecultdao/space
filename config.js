@@ -76,7 +76,7 @@ export const CONFIG = Object.freeze({
       Object.freeze({ address: "0x254d9ba168d7deae34c0007b2a148e1b4bc4f1f5", label: "Deployer / team signer", roles: ["Deployer", "Team signer"], externalReference: true, excludeCultTestBalance: true }),
       Object.freeze({ address: "0x81fd28fdde64c358f719861c418e04f1a4159258", label: "Team · 4% LP tax recipient", roles: ["Team multisig · 2/2", "Tax source: zkFOL / WETH pool"], taxRecipient: true, externalReference: true }),
       Object.freeze({ address: "0x717869c941f2691af1338a8cade7690d0d846fce", label: "Migration CULT recipient", roles: ["Team signer", "CULT withdrawal recipient", "Migration-related CULT balance"], migrationRecipient: true, externalReference: true }),
-      Object.freeze({ address: "0x11be1aed2fd5399c9ce5f82dec6fe7b9d6de6b7a", label: "Team transfer wallet", roles: ["Team transfer"], externalReference: true })
+      Object.freeze({ address: "0x11be1aed2fd5399c9ce5f82dec6fe7b9d6de6b7a", label: "Team transfer wallet", roles: ["Team transfer"], externalReference: true, flowTransit: true })
     ]),
     balanceTokens: Object.freeze([
       Object.freeze({ address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", symbol: "WETH", decimals: 18, priceKey: "ethUsd" }),

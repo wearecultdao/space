@@ -1,17 +1,44 @@
 import * as THREE from "three";
-import { CONFIG } from "./config.js?v=20261127-v3-curved-flows";
-import { packZkfolWallets } from "./v3-packing.js?v=20261127-v3-curved-flows";
-import { validateSpherePacking, createSphereCollisionQuery } from "./supply-packing.js?v=20261127-v3-curved-flows";
-import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary } from "./v3-model.js?v=20261127-v3-curved-flows";
+import { CONFIG } from "./config.js?v=20261127-v3-centre-hulls-ten";
+import { packZkfolWallets } from "./v3-packing.js?v=20261127-v3-centre-hulls-ten";
+import { planFlowCircle, flowCirclePoint, flowCircleTangent, visibleFlowRanges } from "./flow-routing.js?v=20261127-v3-centre-hulls-ten";
+import { validateSpherePacking, createSphereCollisionQuery } from "./supply-packing.js?v=20261127-v3-centre-hulls-ten";
+import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary } from "./v3-model.js?v=20261127-v3-centre-hulls-ten";
 
 const VIOLET = 0xa28aff;
 const ASH = 0xa7adb0;
 const WETH = 0xa8c7ff;
 const OUTFLOW = 0xdba46c;
 const SHIMMER = 0xffe4b8;
-const detachedMargin = (shellRadius) => Math.max(1.1, shellRadius * .18);
+const detachedMargin = (shellRadius) => Math.max(4, shellRadius * .65);
+const detachedPairGap = (shellRadius) => Math.max(3.5, shellRadius * .5);
 const short = (address) => `${address.slice(0, 6)}…${address.slice(-4)}`;
 const vector = (position) => new THREE.Vector3(position.x, position.y, position.z);
+function placeOnOuterPole(center, direction, minimumDistance, radius, obstacles, preferred = direction) {
+  const across=new THREE.Vector3().crossVectors(direction,Math.abs(direction.y)<.85?new THREE.Vector3(0,1,0):new THREE.Vector3(1,0,0)).normalize();
+  const up=new THREE.Vector3().crossVectors(across,direction),directions=[preferred,direction];
+  for(const degrees of [15,25,35,45,55])for(let index=0;index<32;index++){
+    const angle=degrees*Math.PI/180,phase=index*Math.PI*2/32;
+    directions.push(direction.clone().multiplyScalar(Math.cos(angle))
+      .addScaledVector(across,Math.sin(angle)*Math.cos(phase)).addScaledVector(up,Math.sin(angle)*Math.sin(phase)));
+  }
+  // Keep the reference at the same detached level as the tax wallet, within
+  // the outer polar cap. Only increase distance when that cap has no room.
+  for(let step=0;step<=16;step++)for(const candidate of directions){
+    const point=center.clone().addScaledVector(candidate,minimumDistance+step*Math.max(.2,radius*.15));
+    if(obstacles.every(obstacle=>point.distanceTo(vector(obstacle.position))>=radius+obstacle.radius+.025))return point;
+  }
+  const blocked = obstacles.flatMap(obstacle => {
+    const delta=vector(obstacle.position).sub(center),along=delta.dot(direction);
+    const perpendicular=Math.max(0,delta.lengthSq()-along*along),reach=radius+obstacle.radius+.025;
+    if(perpendicular>=reach*reach)return [];
+    const half=Math.sqrt(reach*reach-perpendicular);
+    return [[along-half,along+half]];
+  }).sort((a,b)=>a[0]-b[0]);
+  let distance=minimumDistance;
+  for(const [start,end] of blocked)if(distance>=start&&distance<=end)distance=end+.025;
+  return center.clone().addScaledVector(direction,distance);
+}
 const material = (color, opacity = 0.9, glow = 0.1) => new THREE.MeshStandardMaterial({
   color, emissive: color, emissiveIntensity: glow, roughness: 0.38,
   metalness: 0.12, transparent: opacity < 1, opacity, depthWrite: opacity > 0.55
@@ -30,41 +57,173 @@ function addSphere(view, group, position, radius, color, selection, focusGroups,
   return mesh;
 }
 
-function addFlowConnection(group, start, end, {
-  origin, boundsCenter = origin, groups, selections = [], kind = "outflow", valueUsd = null, maximumValueUsd = 0
-}) {
-  const delta = end.clone().sub(start);
-  const direction = delta.clone().normalize();
-  const middle = start.clone().lerp(end, .5);
-  const bend = middle.clone().sub(origin);
-  bend.addScaledVector(direction, -bend.dot(direction));
-  if (bend.lengthSq() < 1e-8) {
-    bend.crossVectors(direction, Math.abs(direction.y) < .85 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0));
+function pulseTexture(view) {
+  if (view.flowPulseTexture) return view.flowPulseTexture;
+  const size = 32, pixels = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const r = Math.hypot((x + .5) / size * 2 - 1, (y + .5) / size * 2 - 1);
+    const index = (y * size + x) * 4;
+    pixels[index] = pixels[index + 1] = pixels[index + 2] = 255;
+    pixels[index + 3] = Math.round(255 * Math.exp(-r * r * 8) * Math.max(0, 1 - r));
   }
-  bend.normalize().multiplyScalar(Math.min(2.6, Math.max(.35, delta.length() * .24)));
-  const curve = new THREE.CubicBezierCurve3(start,
-    start.clone().addScaledVector(delta, .28).add(bend),
-    start.clone().addScaledVector(delta, .72).add(bend), end);
+  const texture = new THREE.DataTexture(pixels, size, size);
+  texture.minFilter = texture.magFilter = THREE.LinearFilter;
+  texture.needsUpdate = true;
+  view.flowPulseTexture = texture;
+  return texture;
+}
+
+class RoutedFlowCircle extends THREE.Curve {
+  constructor(options) {
+    super();
+    this.type = "RoutedFlowCircle";
+    this.plan = planFlowCircle(options);
+  }
+
+  getPoint(t, target = new THREE.Vector3()) {
+    return target.copy(flowCirclePoint(this.plan, t));
+  }
+
+  getTangent(t, target = new THREE.Vector3()) {
+    return target.copy(flowCircleTangent(this.plan, t));
+  }
+}
+
+class VisibleFlowSection extends THREE.Curve {
+  constructor(logicalCurve,start,end){
+    super();this.logicalCurve=logicalCurve;this.plan=logicalCurve.plan;this.start=start;this.end=end;
+  }
+  getPoint(t,target=new THREE.Vector3()){return this.logicalCurve.getPoint(this.start+(this.end-this.start)*t,target);}
+  getTangent(t,target=new THREE.Vector3()){return this.logicalCurve.getTangent(this.start+(this.end-this.start)*t,target);}
+}
+
+function clipFlowMaterial(material,sourceHull,targetHull){
+  material.onBeforeCompile=shader=>{
+    Object.assign(shader.uniforms,{
+      flowSourceCentre:{value:vector(sourceHull.position)},flowSourceRadius:{value:sourceHull.radius},
+      flowTargetCentre:{value:vector(targetHull.position)},flowTargetRadius:{value:targetHull.radius}
+    });
+    shader.vertexShader=shader.vertexShader.replace("#include <common>","#include <common>\nvarying vec3 vFlowPosition;")
+      .replace("#include <begin_vertex>","#include <begin_vertex>\nvFlowPosition=position;");
+    shader.fragmentShader=shader.fragmentShader.replace("#include <common>",`#include <common>
+      varying vec3 vFlowPosition;uniform vec3 flowSourceCentre;uniform float flowSourceRadius;
+      uniform vec3 flowTargetCentre;uniform float flowTargetRadius;`)
+      .replace("#include <clipping_planes_fragment>",`#include <clipping_planes_fragment>
+        if(distance(vFlowPosition,flowSourceCentre)<flowSourceRadius
+          ||distance(vFlowPosition,flowTargetCentre)<flowTargetRadius)discard;`);
+  };
+  return material;
+}
+
+function addFlowConnection(group, {
+  view, sourceSphere, targetSphere, sourceEnvelope, envelopes, obstacles,
+  boundsCenter, groups, selections = [], connectedSelections = [], connectedVisuals = [], route = null,
+  kind = "outflow", valueUsd = null, maximumValueUsd = 0, color = OUTFLOW, compact = false, targetHull = targetSphere
+}) {
+  const reservedRoutes=(view.flowRoutes ||= []);
+  const sphereKey=sphere=>[sphere.position.x,sphere.position.y,sphere.position.z,sphere.radius].map(value=>value.toFixed(7)).join(":");
+  const sourceKey=sphereKey(sourceSphere),targetKey=sphereKey(targetSphere);
+  const bundles=(view.flowBundles ||= new Map()),bundleKey=`${sourceKey}>${targetKey}`;
+  const bundle=kind!=="lp-funding"?bundles.get(bundleKey):null;
+  const curve = new RoutedFlowCircle({ source: sourceSphere, target: targetSphere,
+    sourceEnvelope, routingEnvelope: envelopes.find(row=>row.name==="zkFOL"),
+    avoidEnvelope: envelopes.find(row=>row.name==="CULT"), envelopes, obstacles, reservedRoutes, compact,
+    bundleRoute:bundle?.route,bundleLane:bundle?.count||0,bundleKey });
+  if(kind!=="lp-funding"){
+    if(bundle)bundle.count++;else bundles.set(bundleKey,{route:curve.plan,count:1});
+  }
+  reservedRoutes.push(curve.plan);
+  const visibleRanges=visibleFlowRanges(curve.plan,[sourceSphere,targetHull]);
+  if(!visibleRanges.length)return 0;
+  const visibleCurve=new THREE.CurvePath();
+  visibleCurve.logicalCurve=curve;visibleCurve.plan=curve.plan;
+  for(const [start,end] of visibleRanges)visibleCurve.add(new VisibleFlowSection(curve,start,end));
   // Width follows the square root of each route's share, with a readable
   // minimum. A source-only tax annotation has no invented historical value.
   const share = valueUsd > 0 && maximumValueUsd > 0 ? Math.min(1, valueUsd / maximumValueUsd) : 0;
-  const width = .024 + .036 * Math.sqrt(share);
-  for (const [scale, opacity] of [[1, .3], [2.5, .045], [4, .012]]) {
-    const line = new THREE.Mesh(new THREE.TubeGeometry(curve, 64, width * scale, 6, false),
-      new THREE.MeshBasicMaterial({ color: OUTFLOW, transparent: true, opacity, depthWrite: false }));
+  const width = sourceEnvelope.name === "Outflow cluster"
+    ? Math.min(.015,Math.max(.005,Math.min(sourceSphere.radius,targetSphere.radius)*.18))
+    : .04 + .05 * Math.sqrt(share);
+  const routeSelection = route ? { space: "zkfol", kind: "flow-connection", ...route } : null;
+  const relatedSelections = [...new Set([...selections, ...connectedSelections,
+    ...(routeSelection ? [routeSelection] : [])].filter(Boolean))];
+  const decorate = (line) => {
     line.userData.focusGroups = groups;
     line.userData.keepTransparency = true;
     line.userData.flowLine = true;
     line.userData.connectionKind = kind;
-    line.userData.connectionSelections = selections;
-    line.userData.independentRoleReference = kind === "lp-tax";
+    line.userData.connectionSelections = relatedSelections;
+    line.userData.independentRoleReference = true;
     line.userData.flowValueUsd = valueUsd;
-    group.add(line);
+    return line;
+  };
+  let coreLine = null;
+  for (const [scale, opacity] of [[1, .45], [2.5, .075], [4, .02]]) {
+    const line = new THREE.Mesh(new THREE.TubeGeometry(visibleCurve, 96, width * scale, 8, false),
+      clipFlowMaterial(new THREE.MeshBasicMaterial({ color, transparent: true,
+        opacity, depthWrite: false }),sourceSphere,targetHull));
+    group.add(decorate(line));
+    if (scale === 1) coreLine = line;
   }
-  return curve.getPoints(64).reduce((extent, point) => Math.max(extent, point.distanceTo(boundsCenter) + width * 4), 0);
+  if (sourceEnvelope) {
+    const otherEnvelope = envelopes.find(row => row.name === "zkFOL" && row !== sourceEnvelope)
+      || envelopes.find(row => row.name === "CULT") || sourceEnvelope;
+    const interior = new THREE.Mesh(new THREE.TubeGeometry(visibleCurve, 96, width, 8, false), new THREE.ShaderMaterial({
+      uniforms: { shellOpacity: { value: .18 }, lineColor: { value: new THREE.Color(color) },
+        envelopeCenter: { value: vector(sourceEnvelope.center) }, envelopeRadius: { value: sourceEnvelope.radius },
+        otherCenter: { value: vector(otherEnvelope.center) }, otherRadius: { value: otherEnvelope.radius },
+        sourceCentre:{value:vector(sourceSphere.position)},sourceRadius:{value:sourceSphere.radius},
+        targetCentre:{value:vector(targetHull.position)},targetRadius:{value:targetHull.radius} },
+      vertexShader: `varying vec3 vLinePosition;
+        void main(){vLinePosition=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`,
+      fragmentShader: `uniform float shellOpacity;uniform vec3 lineColor;uniform vec3 envelopeCenter;
+        uniform float envelopeRadius;uniform vec3 otherCenter;uniform float otherRadius;
+        uniform vec3 sourceCentre;uniform float sourceRadius;uniform vec3 targetCentre;uniform float targetRadius;varying vec3 vLinePosition;
+        void main(){if(distance(vLinePosition,sourceCentre)<sourceRadius||distance(vLinePosition,targetCentre)<targetRadius)discard;
+          float inside=max(1.0-smoothstep(envelopeRadius-.12,envelopeRadius+.06,distance(vLinePosition,envelopeCenter)),
+          1.0-smoothstep(otherRadius-.12,otherRadius+.06,distance(vLinePosition,otherCenter)));
+          if(inside<.01)discard;gl_FragColor=vec4(lineColor,shellOpacity*inside);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`,
+      transparent: true, depthTest: false, depthWrite: false
+    }));
+    interior.renderOrder = 3;
+    decorate(interior).userData.flowInterior = true;
+    group.add(interior);
+  }
+  if (routeSelection && view) {
+    const picker = decorate(new THREE.Mesh(new THREE.TubeGeometry(visibleCurve, 96, Math.max(.09, width * 2), 8, false),
+      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, colorWrite: false, depthWrite: false })));
+    picker.userData.selection = routeSelection;
+    picker.userData.flowPickTarget = true;
+    picker.userData.flowCoreMesh = coreLine;
+    picker.userData.disableFastFocus = true;
+    picker.userData.connectedSelections = connectedSelections.filter(Boolean);
+    picker.userData.connectedVisuals = connectedVisuals;
+    picker.userData.flowEndpointBodies = [sourceSphere,targetSphere];
+    picker.userData.flowVisibleHulls = [sourceSphere,targetHull];
+    view.interactive.push(picker);
+    group.add(picker);
+    const pulseColor = kind === "lp-funding" ? 0xd9dfe3 : 0xffd7a0;
+    const pulse = new THREE.Sprite(new THREE.SpriteMaterial({ map: pulseTexture(view), color: pulseColor,
+      transparent: true, opacity: 0, depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending }));
+    pulse.scale.setScalar(sourceEnvelope.name === "Outflow cluster" ? .12 : .5);
+    pulse.renderOrder = 9;
+    pulse.userData.flowPulse = true;
+    pulse.userData.focusGroups = groups;
+    pulse.userData.connectionSelections = relatedSelections;
+    pulse.userData.focusAttenuation = 1;
+    group.add(pulse);
+    if (kind === "lp-tax") view.taxFlowConnection = { curve, source: sourceSphere, target: targetSphere };
+    const pulses = (view.flowPulses ||= []);
+    pulses.push({ sprite:pulse,curve,visibleRanges,period:8,travel:5.5,delay:pulses.length*.2,
+      startedAt:view.clock?.getElapsedTime?.()||0,maxCycles:kind==="lp-funding"?10:Infinity });
+  }
+  return curve.getPoints(96).reduce((extent, point) => Math.max(extent, point.distanceTo(boundsCenter) + width * 4), 0);
 }
 
-function addShimmer(view, group, position, radius, focusGroups) {
+function addShimmer(view, group, position, radius, focusGroups, strength = 1) {
   const key=[position.x,position.y,position.z,radius].map(value=>value.toFixed(7)).join(":");
   const existing=(group.userData.roleShimmers ||= new Map()).get(key);
   if(existing){
@@ -72,12 +231,12 @@ function addShimmer(view, group, position, radius, focusGroups) {
     return;
   }
   const rims=[];
-  for(const [scale,opacity]of[[1.005,.12],[1.025,.025]]){
-    const rim=view.addShell({center:position,radius:radius*scale,color:0xffffff,opacity,parent:group});
+  for(const [scale,opacity]of[[1.012,.32],[1.045,.075]]){
+    const rim=view.addShell({center:position,radius:radius*scale,color:0xffffff,opacity:opacity*strength,parent:group});
     rim.material.depthTest=false;
     rim.material.side=THREE.FrontSide;
     rim.material.uniforms.shellFill.value=0;
-    rim.material.uniforms.shellRimPower.value=5.5;
+    rim.material.uniforms.shellRimPower.value=3.2;
     rim.renderOrder=4;
     rim.userData.focusGroups=[...focusGroups];
     rim.userData.roleShimmer=true;
@@ -546,8 +705,8 @@ export function addV3Space(view, data, cultLayout) {
     center: translation, shellRadius: shellRadius + (detached ? detachedMargin(shellRadius) : 0), radius, awayFrom: cultLayout.center,
     obstacles: [
       { position: cultLayout.center, radius: cultLayout.shellRadius },
-      ...(poolExterior ? [poolExterior] : []), ...dockedRows
-    ]
+      ...(poolExterior ? [poolExterior] : []), ...(cultLayout.poolExterior ? [cultLayout.poolExterior] : []), ...dockedRows
+    ].map(obstacle => detached ? { ...obstacle, radius: obstacle.radius + detachedPairGap(shellRadius) } : obstacle)
   }).position);
   const referenceRows = info.wallets.filter((wallet) => walletDefinition(wallet.address, CONFIG.v3.wallets)?.externalReference
     && !cultHolderHit(view, wallet.address)
@@ -563,12 +722,12 @@ export function addV3Space(view, data, cultLayout) {
   const exteriorRows = [
     ...docked.map((row) => ({ address: row.address, radius: row.radius })),
     ...referenceRows.map((row) => ({ address: row.wallet.address, radius: row.radius,
-      detached: Boolean(walletDefinition(row.wallet.address, CONFIG.v3.wallets)?.taxRecipient) }))
+      detached: true }))
   ].sort((first, second) => second.radius - first.radius || addressKey(first.address).localeCompare(addressKey(second.address)));
   for (const row of exteriorRows) {
     const position = dockPosition(row.radius, row.detached);
     dockPositions.set(addressKey(row.address), position);
-    dockedRows.push({ position, radius: row.radius });
+    dockedRows.push({ position, radius: row.radius, detached: Boolean(row.detached) });
   }
   docked.forEach((row) => {
     const position = dockPositions.get(addressKey(row.address));
@@ -600,17 +759,30 @@ export function addV3Space(view, data, cultLayout) {
     const position = poolExterior.position;
     const poolSelection = {
       space: "zkfol", kind: "wallet", kicker: "UNISWAP V2 POOL", title: "zkFOL / WETH", address: CONFIG.v3.pool,
-      description: "The zkFOL reserve is included inside the zkFOL supply; the WETH reserve is outside. Both halves are selected together.",
+      description: "Team-owned liquidity. The zkFOL reserve is included inside the zkFOL supply; the WETH reserve is outside. Both halves are selected together.",
       valueUsd: info.pool.tokenAmount * info.unitUsd + info.pool.wethAmount * data.market.ethUsd,
-      metrics: [["zkFOL reserve", { amount: info.pool.tokenAmount, symbol: "zkFOL" }], ["WETH reserve", { amount: info.pool.wethAmount, symbol: "WETH" }]]
+      metrics: [["LP ownership", "Team"], ["zkFOL reserve", { amount: info.pool.tokenAmount, symbol: "zkFOL" }], ["WETH reserve", { amount: info.pool.wethAmount, symbol: "WETH" }]]
     };
-    const wethMesh = addSphere(view, group, position, wethRadius, WETH, poolSelection, ["zkfol", "zkfol-pool"], 32);
+    const wethMesh = addSphere(view, group, position, wethRadius, WETH, poolSelection, ["zkfol", "zkfol-pool", "team"], 32);
     const pair = [tokenVisual, { position, radius: wethRadius, color: WETH }];
     tokenVisual.mesh.userData.selection = poolSelection;
+    tokenVisual.mesh.userData.focusGroups.push("team");
+    tokenVisual.mesh.userData.teamPool = wethMesh.userData.teamPool = true;
     tokenVisual.mesh.userData.selectionGroupVisuals = pair;
     wethMesh.userData.selectionGroupVisuals = pair;
+    addShimmer(view,group,tokenVisual.position,tokenVisual.radius,["zkfol","zkfol-pool","team"],.45);
+    addShimmer(view,group,position,wethRadius,["zkfol","zkfol-pool","team"],.45);
+    registerGroups(view,["team"],tokenVisual.position);
     externalExtent = Math.max(externalExtent, position.distanceTo(translation) + wethRadius);
   }
+  const envelopes = [{ center: cultLayout.center, radius: cultLayout.shellRadius, name: "CULT" },
+    { center: translation, radius: shellRadius, name: "zkFOL" }];
+  view.supplyGroup.updateWorldMatrix(true, true);
+  const portfolioObstacles=(view.portfolioOrbit?.rows||[]).map(row=>({radius:row.radius,
+    position:view.supplyGroup.worldToLocal(row.mesh.getWorldPosition(new THREE.Vector3()))}));
+  const routingObstacles = [...view.supplyPacking.items, ...packing.items, ...dockedRows,
+    ...portfolioObstacles,
+    ...(poolExterior ? [poolExterior] : []), ...(cultLayout.poolExterior ? [cultLayout.poolExterior] : [])];
   // Team assets other than zkFOL are references. CULT stays in its original
   // ledger and never becomes a second counted amount in these external balls.
   for (const { wallet, assets, valueUsd, radius } of referenceRows) {
@@ -636,17 +808,23 @@ export function addV3Space(view, data, cultLayout) {
         ...(wallet.roles.includes("Outflow tracking") ? [["Historical outflow", "Analysis pending"]] : [])]
     };
     const referenceMesh = addSphere(view, group, position, radius, taxRecipient ? OUTFLOW : VIOLET, selection, groups);
-    referenceMesh.userData.independentRoleReference = taxRecipient;
     if (!(valueUsd > 0)) { referenceMesh.material.wireframe = true; referenceMesh.material.opacity = 0.55; referenceMesh.material.transparent = true; }
-    if (!taxRecipient) addShimmer(view, group, position, radius, groups);
+    addShimmer(view, group, position, radius, groups);
     if (taxRecipient) {
-      const source = visuals.get(CONFIG.v3.pool);
-      if (source) {
-        const direction = position.clone().sub(source.position).normalize();
-        externalExtent = Math.max(externalExtent, addFlowConnection(group,
-          source.position.clone().addScaledVector(direction, source.radius),
-          position.clone().addScaledVector(direction, -radius), {
-            origin: translation, groups, selections: [selection], kind: "lp-tax"
+      const tokenSource = visuals.get(CONFIG.v3.pool);
+      if (tokenSource) {
+        const source = poolExterior || tokenSource;
+        externalExtent = Math.max(externalExtent, addFlowConnection(group, {
+            view, boundsCenter: translation, sourceSphere: source, targetSphere: { position, radius },
+            sourceEnvelope: envelopes[1], envelopes, obstacles: routingObstacles,
+            groups, selections: [selection], kind: "lp-tax",
+            connectedSelections: [tokenSource.mesh?.userData.selection, selection],
+            connectedVisuals: [tokenSource, ...(poolExterior ? [poolExterior] : []), { position, radius }],
+            route: { kicker: "LP TAX CONNECTION", title: "zkFOL pool → Team tax recipient",
+              description: "Source connection for the 4% LP tax. The recipient's current assets remain outside the zkFOL total; this connection does not assert cumulative tax revenue.",
+              metrics: [["Source", "zkFOL / WETH pool"], ["Pool address", CONFIG.v3.pool],
+                ["Recipient", wallet.address], ["Tax", "4%"]],
+              explorerUrl: `${CONFIG.network.explorer}${wallet.address}` }
           }));
       }
     }
@@ -758,6 +936,7 @@ export function addV3Space(view, data, cultLayout) {
   }
   if(data.outflow){
     const flowLayout=addMigrationOutflow(view,data,{group,center:translation,shellRadius,cultLayout,
+      envelopes,routingObstacles,poolVisual:visuals.get(CONFIG.v3.pool),poolExterior,
       obstacles:[...(poolExterior?[poolExterior]:[]),...(cultLayout.poolExterior?[cultLayout.poolExterior]:[]),...dockedRows]});
     externalExtent=Math.max(externalExtent,flowLayout.extent);
   }
@@ -772,14 +951,33 @@ export function addV3Space(view, data, cultLayout) {
   return { center: combinedCenter, radius: combinedRadius + 0.25, shellCenter: translation, shellRadius };
 }
 
-function addMigrationOutflow(view,data,{group,center,shellRadius,cultLayout,obstacles}){
+function addMigrationOutflow(view,data,{group,center,shellRadius,cultLayout,envelopes,routingObstacles,obstacles,poolVisual,poolExterior}){
   const flow=data.outflow,color=OUTFLOW;
   const cultValue=Number(data.tokens.cult.totalSupply)*Number(data.market.cultUsd);
   const scaled=flow.valueUsd>0&&cultValue>0;
   const radius=scaled?7.6*Math.cbrt(flow.valueUsd/cultValue):.13;
   const margin=detachedMargin(shellRadius);
-  const position=vector(dockOutsideCommunity({center,shellRadius:shellRadius+margin,radius,awayFrom:cultLayout.center,
-    obstacles:[{position:cultLayout.center,radius:cultLayout.shellRadius},...obstacles]}).position);
+  const taxLane=view.taxFlowConnection;
+  const laneObstacles=[];
+  if(taxLane){
+    const laneRadius=Math.max(.8,shellRadius*.12);
+    for(let index=0;index<=32;index++){
+      laneObstacles.push({position:taxLane.source.position.clone().lerp(taxLane.target.position,index/32),radius:laneRadius});
+      laneObstacles.push({position:taxLane.curve.getPoint(index/32),radius:laneRadius});
+    }
+  }
+  const pole=center.clone().sub(cultLayout.center).normalize();
+  const preferred=pole.clone();
+  if(taxLane){
+    const side=taxLane.target.position.clone().sub(center).projectOnPlane(pole);
+    if(side.lengthSq()<1e-8)side.copy(taxLane.source.position).sub(center).projectOnPlane(pole);
+    if(side.lengthSq()<1e-8)side.crossVectors(pole,new THREE.Vector3(0,1,0));
+    if(side.lengthSq()<1e-8)side.crossVectors(pole,new THREE.Vector3(1,0,0));
+    if(side.lengthSq()>1e-8)preferred.multiplyScalar(Math.cos(Math.PI/4)).addScaledVector(side.normalize(),-Math.sin(Math.PI/4));
+  }
+  const position=placeOnOuterPole(center,pole,shellRadius+margin+radius,radius,
+    [{position:cultLayout.center,radius:cultLayout.shellRadius+detachedPairGap(shellRadius)},
+      ...obstacles.map(obstacle=>({...obstacle,radius:obstacle.radius+detachedPairGap(shellRadius)})),...laneObstacles],preferred);
   const groups=["outflow"],metrics=[
     ...flow.totals.map(asset=>[asset.symbol,{amount:asset.amount,symbol:asset.symbol}]),
     ["History",!flow.available?"Unavailable":flow.retainedHistory?"Previous history retained":flow.complete?"Complete indexed history":"Partial history"],
@@ -795,16 +993,48 @@ function addMigrationOutflow(view,data,{group,center,shellRadius,cultLayout,obst
     ["Through block",flow.blockTag||"Unavailable"]
   ];
   const selection={space:"zkfol",kind:"outflow-aggregate",kicker:"CUMULATIVE EXTERNAL OUTFLOW",title:"Migration / team outflow",
-    description:"Historical payments to third parties from migration-derived proceeds. Forwarding after the first exit never adds volume. This is a history reference, excluded from both supply spheres; it does not show current recipient balances or assume future team decisions.",
+    description:"Historical payments from migration-derived proceeds to addresses outside the known migration/team wallets. Forwarding after the first exit never adds volume. This history reference is excluded from both supply spheres; unknown recipient ownership is not inferred.",
     ...(flow.available?{valueUsd:flow.valueUsd}:{}),metrics,
     flowTransactions:flow.transactions,flowReview:flow.review||[],flowWarnings:flow.warnings||[],
     flowRecipients:flow.recipients,explorerUrl:`${CONFIG.network.explorer}${CONFIG.v3.migration}`};
-  const mesh=addSphere(view,group,position,radius,color,selection,groups,32);
-  mesh.material.opacity=scaled?.48:.5;mesh.material.transparent=true;mesh.material.depthWrite=false;
+  const aggregateGroups=[...groups,"team"];
+  const mesh=addSphere(view,group,position,radius,color,selection,aggregateGroups,32);
+  mesh.material.opacity=scaled?.24:.5;mesh.material.transparent=true;mesh.material.depthWrite=false;
   mesh.material.wireframe=!scaled;mesh.userData.keepTransparency=true;mesh.userData.markerOnly=!scaled;
-  registerGroups(view,groups,position);
+  mesh.userData.flowAggregateContainer=true;
+  registerGroups(view,aggregateGroups,position);
   const rim=view.addShell({center:position,radius:radius*1.008,color,opacity:scaled?.23:.08,parent:group});
-  rim.userData.focusGroups=groups;rim.userData.keepTransparency=true;
+  rim.userData.focusGroups=aggregateGroups;rim.userData.keepTransparency=true;
+  addShimmer(view,group,position,radius,aggregateGroups);
+  const outward=position.clone().sub(center).normalize();
+  const across=new THREE.Vector3().crossVectors(outward,Math.abs(outward.y)<.9?new THREE.Vector3(0,1,0):new THREE.Vector3(1,0,0)).normalize();
+  const up=new THREE.Vector3().crossVectors(across,outward);
+  const clusterRadius=Math.min(radius*.28,.32);
+  const markerRadius=Math.min(.055,radius*.075,radius*.3/Math.sqrt(Math.max(1,flow.recipients.length)));
+  const targets=[];
+  flow.recipients.forEach((recipient,index)=>{
+    const axial=1-2*(index+.5)/Math.max(1,flow.recipients.length);
+    const radial=Math.sqrt(Math.max(0,1-axial*axial)),angle=index*2.399963229728653;
+    const target=position.clone().addScaledVector(outward,axial*clusterRadius)
+      .addScaledVector(across,Math.cos(angle)*radial*clusterRadius)
+      .addScaledVector(up,Math.sin(angle)*radial*clusterRadius);
+    const targetSelection={space:"zkfol",kind:"flow-recipient",kicker:"OUTFLOW · FIRST EXTERNAL RECIPIENT",
+      title:short(recipient.address),address:recipient.address,valueUsd:recipient.valueUsd,
+      description:"Cumulative migration-derived payments received at the first exit from the known migration/team wallets. This marker is inside the combined outflow bubble; value is represented only by the outer bubble. Recipient ownership is not established by the transfer alone.",
+      metrics:[...recipient.totals.map(asset=>[asset.symbol,{amount:asset.amount,symbol:asset.symbol}]),
+        ["Team relationship","Not verified"]],flowTransactions:recipient.transactions};
+    const marker=addSphere(view,group,target,markerRadius,0xf3c98a,targetSelection,groups,20);
+    marker.material.opacity=.78;marker.material.transparent=true;marker.material.depthWrite=false;
+    marker.material.emissiveIntensity=.28;marker.renderOrder=2;
+    marker.userData.markerOnly=true;marker.userData.keepTransparency=true;
+    marker.userData.flowRecipientContainer=mesh;
+    targets.push(marker);
+  });
+  const targetMarkers=new Map(targets.map(marker=>[addressKey(marker.userData.selection.address),marker]));
+  const aggregateObstacle={position,radius};
+  const clusterEnvelope={center:position,radius,name:"Outflow cluster"};
+  const flowEnvelopes=[...envelopes,clusterEnvelope];
+  const connectionObstacles=[...routingObstacles,aggregateObstacle,...targets.map(marker=>({position:marker.position,radius:marker.scale.x,clusterMarker:true}))];
   const unitValues=new Map(flow.totals.map(asset=>[asset.id,asset.amount>0?asset.valueUsd/asset.amount:0]));
   const sourceValues=new Map();
   for(const transaction of flow.transactions){
@@ -814,42 +1044,143 @@ function addMigrationOutflow(view,data,{group,center,shellRadius,cultLayout,obst
   }
   const maximumValueUsd=Math.max(0,...sourceValues.values(),...flow.recipients.map(recipient=>recipient.valueUsd));
   let extent=center.distanceTo(position)+radius;
-  const link=(start,end,valueUsd,recipientSelection=null)=>{
-    extent=Math.max(extent,addFlowConnection(group,start,end,{
-      origin:recipientSelection?position:center,boundsCenter:center,groups,
-      selections:recipientSelection?[selection,recipientSelection]:[selection],valueUsd,maximumValueUsd
-    }));
-  };
-  for(const [address,valueUsd]of sourceValues){
-    const hit=cultHolderHit(view,address)||view.interactive.map(object=>({object}))
-      .find(hit=>addressKey(hit.object.userData.selection?.address)===addressKey(address)&&hit.object.parent===group);
-    if(!hit)continue;
-    const source=cultVisualForHit(hit);
-    const direction=position.clone().sub(source.position).normalize();
-    link(source.position.clone().addScaledVector(direction,source.radius),position.clone().addScaledVector(direction,-radius),valueUsd);
-  }
-  const outward=position.clone().sub(center).normalize();
-  const across=new THREE.Vector3().crossVectors(outward,Math.abs(outward.y)<.9?new THREE.Vector3(0,1,0):new THREE.Vector3(1,0,0)).normalize();
-  const up=new THREE.Vector3().crossVectors(across,outward);
-  const targetDistance=radius+Math.max(.8,radius*.38);
-  const targets=[];
-  flow.recipients.forEach((recipient,index)=>{
-    const angle=2*Math.PI*index/Math.max(1,flow.recipients.length);
-    const direction=outward.clone().multiplyScalar(.5).addScaledVector(across,Math.cos(angle)*.75)
-      .addScaledVector(up,Math.sin(angle)*.75).normalize();
-    const target=position.clone().addScaledVector(direction,targetDistance);
-    const targetSelection={space:"zkfol",kind:"flow-recipient",kicker:"OUTFLOW · FIRST EXTERNAL RECIPIENT",
-      title:short(recipient.address),address:recipient.address,valueUsd:recipient.valueUsd,
-      description:"Cumulative migration-derived payments received at the first exit from the tracked team area. The marker has fixed size; the total is represented only by the detached outflow bubble. Later forwarding does not change it.",
-      metrics:recipient.totals.map(asset=>[asset.symbol,{amount:asset.amount,symbol:asset.symbol}]),flowTransactions:recipient.transactions};
-    const marker=addSphere(view,group,target,.085,color,targetSelection,groups,12);
-    marker.material.wireframe=true;marker.material.opacity=.48;marker.material.transparent=true;
+  const walletHit=address=>cultHolderHit(view,address)||view.interactive.map(object=>({object}))
+    .find(hit=>addressKey(hit.object.userData.selection?.address)===addressKey(address)&&hit.object.parent===group);
+  const transitTargets=[];
+  for(const definition of CONFIG.v3.wallets.filter(wallet=>wallet.flowTransit)){
+    const hit=walletHit(definition.address);
+    if(!hit||hit.object.parent!==group||!hit.object.userData.selection?.kind.endsWith("reference"))continue;
+    const marker=hit.object,previous=marker.position.clone(),oldRadius=marker.scale.x;
+    marker.position.copy(position);marker.scale.setScalar(markerRadius);
+    marker.userData.flowTransit=true;marker.userData.flowRecipientContainer=mesh;
     marker.userData.markerOnly=true;marker.userData.keepTransparency=true;
-    targets.push(marker);
-    link(position.clone().addScaledVector(direction,radius),target,recipient.valueUsd,targetSelection);
-  });
+    marker.userData.focusGroups=["outflow","team"];
+    marker.material.color.setHex(0xf3c98a);marker.material.emissive.setHex(0xf3c98a);
+    marker.userData.selectionColor=0xf3c98a;marker.material.opacity=.78;marker.material.wireframe=false;
+    marker.material.depthWrite=false;marker.renderOrder=2;
+    group.children.filter(child=>child.userData.roleShimmer&&child.position.distanceTo(previous)<1e-6)
+      .forEach(child=>{child.position.copy(position);child.scale.multiplyScalar(markerRadius/oldRadius);});
+    for(const obstacle of routingObstacles)if(vector(obstacle.position).distanceTo(previous)<1e-6&&Math.abs(obstacle.radius-oldRadius)<1e-6){
+      obstacle.position=marker.position;obstacle.radius=markerRadius;obstacle.clusterMarker=true;
+    }
+    Object.assign(marker.userData.selection,{kind:"flow-transit",kicker:"TEAM · TRANSFER WALLET",
+      valueUsd:sourceValues.get(definition.address)||0,
+      description:"A known team-transfer wallet shown as a small marker inside the historical outflow cluster. Its outgoing payments are represented by the outer aggregate. This internal forwarding marker adds no value to that total."});
+    marker.userData.selection.metrics.push(["Accounting","Internal forwarding marker · no added volume"]);
+    transitTargets.push(marker);
+  }
+  const envelopeFor=hit=>hit.object.userData.flowRecipientContainer?clusterEnvelope
+    :hit.object.parent===view.supplyGroup?envelopes[0]:envelopes[1];
+  const clusterCentre={position,radius:0};
+  const routeObstacles=(sourceHit,targetHit,grouped=false)=>sourceHit.object.userData.flowRecipientContainer||targetHit?.object.userData.flowRecipientContainer
+    ?connectionObstacles.filter(obstacle=>obstacle!==aggregateObstacle&&(!grouped||!obstacle.clusterMarker)):connectionObstacles;
+  const paymentRoutes=new Map();
+  for(const payment of flow.transactions){
+    const id=`${addressKey(payment.from)}:${addressKey(payment.to)}`;
+    if(!paymentRoutes.has(id))paymentRoutes.set(id,[]);
+    paymentRoutes.get(id).push(payment);
+  }
+  for(const transactions of paymentRoutes.values()){
+    const sourceHit=walletHit(transactions[0].from),target=targetMarkers.get(addressKey(transactions[0].to));
+    if(!sourceHit||!target)continue;
+    const sourceVisual=cultVisualForHit(sourceHit);
+    const grouped=!sourceHit.object.userData.flowRecipientContainer;
+    const targetVisual=grouped?clusterCentre:{position:target.position,radius:target.scale.x};
+    const sourceSelection=view.selectionForHit(sourceHit),targetSelection=target.userData.selection;
+    const valueUsd=transactions.reduce((sum,tx)=>sum+Number(tx.raw)/10**tx.decimals*(unitValues.get(tx.asset)||0),0);
+    const sourceEnvelope=envelopeFor(sourceHit);
+    extent=Math.max(extent,addFlowConnection(group,{
+      view,boundsCenter:center,sourceSphere:sourceVisual,targetSphere:targetVisual,
+      targetHull:grouped?aggregateObstacle:targetVisual,
+      sourceEnvelope,envelopes:flowEnvelopes,obstacles:routeObstacles(sourceHit,{object:target},grouped),groups,
+      selections:[selection],valueUsd,maximumValueUsd,kind:"outflow",
+      connectedSelections:[selection,sourceSelection,targetSelection],connectedVisuals:[sourceVisual,targetVisual],
+      route:{kicker:"MIGRATION OUTFLOW CONNECTION",title:`${sourceSelection.title} → ${targetSelection.title}`,
+        description:"Cumulative realised payments between these wallets. External routes meet at the centre of the combined outflow sphere; the individual recipient remains selectable inside it. Each payment is counted only once in the outer aggregate.",
+        valueUsd,metrics:[["From",sourceSelection.title],["Source wallet",sourceSelection.address],
+          ["Source sphere",sourceEnvelope.name],["To",targetSelection.title],["Recipient wallet",targetSelection.address],
+          ["Payments",transactions.length],["Valuation","Cumulative amounts × current prices"]],
+        explorerUrl:`${CONFIG.network.explorer}${sourceSelection.address}`,flowTransactions:transactions}
+    }));
+  }
+  const internalRoutes=new Map();
+  for(const transfer of flow.internalTransfers||[]){
+    const id=`${addressKey(transfer.from)}:${addressKey(transfer.to)}`;
+    if(!internalRoutes.has(id))internalRoutes.set(id,[]);
+    internalRoutes.get(id).push(transfer);
+  }
+  const assetPrices=new Map([["eth",data.market.ethUsd],[addressKey(CONFIG.tokens.cult.address),data.market.cultUsd],
+    ...CONFIG.v3.balanceTokens.map(asset=>[addressKey(asset.address),data.market[asset.priceKey]])]);
+  for(const transfers of internalRoutes.values()){
+    const from=transfers[0].from,to=transfers[0].to,sourceHit=walletHit(from),targetHit=walletHit(to);
+    if(!sourceHit||!targetHit)continue;
+    const sourceVisual=cultVisualForHit(sourceHit);
+    const grouped=Boolean(targetHit.object.userData.flowRecipientContainer)&&!sourceHit.object.userData.flowRecipientContainer;
+    const targetVisual=grouped?clusterCentre:cultVisualForHit(targetHit);
+    const sourceSelection=view.selectionForHit(sourceHit),targetSelection=view.selectionForHit(targetHit);
+    const totals=new Map();
+    for(const transfer of transfers){
+      if(!totals.has(transfer.asset))totals.set(transfer.asset,{symbol:transfer.symbol,decimals:transfer.decimals,raw:0n});
+      totals.get(transfer.asset).raw+=BigInt(transfer.raw);
+    }
+    const assets=[...totals].map(([id,asset])=>({...asset,id,amount:Number(asset.raw)/10**asset.decimals}));
+    const valueUsd=assets.reduce((sum,asset)=>sum+asset.amount*Number(assetPrices.get(asset.id)||0),0);
+    const sourceEnvelope=envelopeFor(sourceHit);
+    extent=Math.max(extent,addFlowConnection(group,{view,boundsCenter:center,sourceSphere:sourceVisual,targetSphere:targetVisual,
+      targetHull:grouped?aggregateObstacle:targetVisual,
+      sourceEnvelope,envelopes:flowEnvelopes,
+      obstacles:routeObstacles(sourceHit,targetHit,grouped),groups:["outflow","migration","team"],
+      kind:"internal-transfer",compact:addressKey(from)===CONFIG.v3.migration
+        &&Boolean(walletDefinition(to,CONFIG.v3.wallets)?.migrationRecipient),
+      valueUsd,maximumValueUsd:Math.max(maximumValueUsd,valueUsd),
+      connectedSelections:[sourceSelection,targetSelection,...(targetHit.object.userData.flowRecipientContainer?[selection]:[])],connectedVisuals:[sourceVisual,targetVisual],
+      route:{kicker:"INTERNAL TRANSFER · NOT ADDED TO OUTFLOW",title:`${sourceSelection.title} → ${targetSelection.title}`,
+        description:"Observed transfers between the tracked migration/team wallets before external payments or LP funding. These show the preceding wallet steps; the amounts are not added to the cumulative outflow. Different asset steps do not imply a one-to-one allocation of mixed funds.",
+        valueUsd,metrics:[["From",sourceSelection.title],["Source wallet",from],["To",targetSelection.title],["Recipient wallet",to],
+          ...assets.map(asset=>[asset.symbol,{amount:asset.amount,symbol:asset.symbol}]),
+          ["Transfers",transfers.length],["Outflow accounting","Internal · excluded"]],
+        explorerUrl:`${CONFIG.network.explorer}${from}`,flowTransactions:transfers}
+    }));
+  }
+  const fundingRoutes=new Map();
+  for(const deposit of flow.liquidityDeposits||[]){
+    if(!deposit.pools?.includes(CONFIG.v3.pool))continue;
+    if(!fundingRoutes.has(deposit.from))fundingRoutes.set(deposit.from,[]);
+    fundingRoutes.get(deposit.from).push(deposit);
+  }
+  for(const [from,records]of fundingRoutes){
+    const sourceHit=walletHit(from);
+    if(!sourceHit||!poolVisual)continue;
+    const sourceVisual=cultVisualForHit(sourceHit),sourceSelection=view.selectionForHit(sourceHit);
+    const deposits=new Map();
+    for(const record of records)for(const deposit of record.poolFunding||[]){
+      if(deposit.pool===CONFIG.v3.pool)deposits.set(`${record.hash}:${deposit.logIndex}:${deposit.asset}`,deposit);
+    }
+    const totals=new Map();
+    for(const deposit of deposits.values()){
+      if(!totals.has(deposit.asset))totals.set(deposit.asset,{symbol:deposit.symbol,decimals:deposit.decimals,raw:0n});
+      totals.get(deposit.asset).raw+=BigInt(deposit.raw);
+    }
+    const assets=[...totals].map(([id,asset])=>({...asset,id,amount:Number(asset.raw)/10**asset.decimals}));
+    const valueUsd=assets.reduce((sum,asset)=>sum+asset.amount*Number(assetPrices.get(asset.id)||0),0);
+    const target=poolExterior||poolVisual;
+    extent=Math.max(extent,addFlowConnection(group,{view,boundsCenter:center,sourceSphere:sourceVisual,targetSphere:target,
+      sourceEnvelope:sourceHit.object.parent===view.supplyGroup?envelopes[0]:envelopes[1],envelopes,obstacles:connectionObstacles,
+      groups:["migration","zkfol-pool","team"],kind:"lp-funding",color:ASH,valueUsd,maximumValueUsd:Math.max(maximumValueUsd,valueUsd),
+      connectedSelections:[sourceSelection,poolVisual.mesh.userData.selection],
+      connectedVisuals:[sourceVisual,poolVisual,...(poolExterior?[poolExterior]:[])],
+      route:{kicker:"LP CREATION / FUNDING",title:`${sourceSelection.title} → zkFOL / WETH pool`,
+        description:"A confirmed liquidity-mint transaction for the zkFOL pool. Where canonical receipt data is available, amounts show assets actually transferred into the pool. This retained liquidity is excluded from cumulative external outflows.",
+        ...(assets.length?{valueUsd}:{}),metrics:[["From",sourceSelection.title],["Source wallet",from],
+          ["To","zkFOL / WETH pool"],["Pool address",CONFIG.v3.pool],
+          ...assets.map(asset=>[`${asset.symbol} into pool`,{amount:asset.amount,symbol:asset.symbol}]),
+          ...(!assets.length?[["Pool transfer amounts","Unavailable"]]:[]),["Outflow accounting","LP funding · excluded"],
+          ["Animation","10 pulse passes · historical funding"]],
+        flowTransactions:records,explorerUrl:`${CONFIG.network.explorer}${CONFIG.v3.pool}`}
+    }));
+  }
   view.groupFocusAnchors.set("outflow",position.clone());
-  view.outflowVisual={mesh,radius,position,selection,targets};
-  return{extent:Math.max(extent,center.distanceTo(position)+targetDistance+.1)};
+  view.outflowVisual={mesh,radius,position,selection,targets,transitTargets,recipientCluster:{center:position.clone(),radius:clusterRadius}};
+  return{extent:extent+.1};
 }
 

@@ -1,10 +1,10 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { CONFIG } from "./config.js?v=20261127-v3-curved-flows";
-import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261127-v3-curved-flows";
-import { packSpheres } from "./supply-packing.js?v=20261127-v3-curved-flows";
-import { addV3Space } from "./v3-scene.js?v=20261127-v3-curved-flows";
-import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection } from "./v3-model.js?v=20261127-v3-curved-flows";
+import { CONFIG } from "./config.js?v=20261127-v3-centre-hulls-ten";
+import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261127-v3-centre-hulls-ten";
+import { packSpheres } from "./supply-packing.js?v=20261127-v3-centre-hulls-ten";
+import { addV3Space } from "./v3-scene.js?v=20261127-v3-centre-hulls-ten";
+import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection } from "./v3-model.js?v=20261127-v3-centre-hulls-ten";
 
 const COLORS = Object.freeze({
   cult: 0xff5252,
@@ -616,6 +616,10 @@ export class UniverseScene {
     this.mergedWalletHits = new Map();
     this.zkfolPacking = null;
     this.outflowVisual = null;
+    this.flowPulses = [];
+    this.flowRoutes = [];
+    this.flowBundles = new Map();
+    this.taxFlowConnection = null;
     this.supplyLabels = {};
     this.groupFocusAnchors = new Map();
     this.focusGroupCounts = new Map();
@@ -2398,6 +2402,27 @@ export class UniverseScene {
       const worldNormal = hit.face.normal.clone().applyMatrix3(normalMatrix).normalize();
       return Math.abs(worldNormal.dot(this.raycaster.ray.direction)) <= 0.56;
     };
+    // Only the visible core wins over an underlying wallet. The wider hit
+    // tube helps outside the body without stealing nearby wallet clicks.
+    const visibleConnection = candidates.find((hit) => hit.object.userData.flowPickTarget
+      && hit.object.userData.flowCoreMesh
+      && this.raycaster.intersectObject(hit.object.userData.flowCoreMesh, false).length > 0);
+    if (visibleConnection) {
+      const endpoint=candidates.find(hit=>!hit.object.userData.flowPickTarget&&hit.distance<visibleConnection.distance
+        &&visibleConnection.object.userData.connectedSelections?.includes(this.selectionForHit(hit)));
+      if(endpoint)return endpoint.object.userData.flowAggregateContainer
+        ?candidates.find(hit=>hit.object.userData.flowRecipientContainer===endpoint.object)||endpoint:endpoint;
+      return candidates.find((hit) => hit.object.userData.flowRecipientContainer
+        && hit.distance < visibleConnection.distance) || visibleConnection;
+    }
+    const outflowContainer = candidates.find((hit) => hit.object.userData.flowAggregateContainer);
+    if (outflowContainer) {
+      const foreground = candidates.find((hit) => hit.distance < outflowContainer.distance
+        && !hit.object.userData.nestedPickContainer && !hit.object.userData.nestedPickRim
+        && this.selectionForHit(hit)?.kind !== "cluster");
+      if (!foreground) return candidates.find((hit) => hit.object.userData.flowRecipientContainer === outflowContainer.object)
+        || outflowContainer;
+    }
     // The transparent Burn aggregate often sits in front of ordinary wallet
     // spheres. Treat it as a fallback picking surface: the nearest concrete
     // wallet or nested Burn component along the ray must win first.
@@ -2435,6 +2460,28 @@ export class UniverseScene {
     }
     this.clearSelection({ reapplyMode: false });
     this.selectionTarget = { object: hit.object, instanceId };
+    if (hit.object.userData.flowLine) {
+      const halo = new THREE.Group();
+      halo.userData.glowMeshes = [];
+      for (const visual of hit.object.userData.connectedVisuals || []) {
+        const rim = new THREE.Mesh(makeSphereGeometry(1, "high"), makeShellMaterial(0xffffff, .27));
+        rim.material.uniforms.shellFill.value = 0;
+        rim.material.uniforms.shellRimPower.value = 3.2;
+        rim.material.depthTest = false;
+        rim.material.side = THREE.FrontSide;
+        rim.position.copy(visual.position);
+        rim.userData.baseRadius = Math.max(.065, visual.radius * 1.04);
+        rim.scale.setScalar(rim.userData.baseRadius);
+        rim.renderOrder = 6;
+        halo.userData.glowMeshes.push(rim);
+        halo.add(rim);
+      }
+      this.selectionHalo = halo;
+      this.root.add(halo);
+      this.applySelectionFocus(hit, selection);
+      this.onSelect?.(selection);
+      return;
+    }
     if (selection.kind !== "cluster") {
       const object = hit.object;
       const focusGroups = object.userData.focusGroups || [];
@@ -2630,6 +2677,9 @@ export class UniverseScene {
       ? this.interactive.filter((object) => object.userData.selection === selection)
       : []);
     if (hit?.object) selectedObjects.add(hit.object);
+    const connectedSelections = new Set(hit?.object.userData.connectedSelections || []);
+    const recipientParent = hit?.object.userData.flowRecipientContainer?.userData.selection;
+    if (recipientParent) connectedSelections.add(recipientParent);
     const roleGroups = ["team", "migration", "devAllocation"];
     const roleSelection = Boolean(selection && [...selectedObjects].some((object) =>
       !object.userData.independentRoleReference
@@ -2637,9 +2687,18 @@ export class UniverseScene {
     const seenMaterials = new Set();
     this.supplyGroup.traverse((object) => {
       if (!object.material) return;
+      if (object.userData.flowPulse) {
+        object.userData.focusAttenuation = (!selection && !focusGroup)
+          || object.userData.connectionSelections?.includes(selection)
+          || (focusGroup && object.userData.focusGroups?.includes(focusGroup)) ? 1 : .2;
+        return;
+      }
       const matchesGroup = focusGroup && object.userData.focusGroups?.includes(focusGroup);
       const secondaryRole = roleSelection && !object.userData.independentRoleReference
         && roleGroups.some((group) => object.userData.focusGroups?.includes(group));
+      const connected = !object.isInstancedMesh && (connectedSelections.has(object.userData.selection)
+        || (selection && object.userData.flowRecipientContainer?.userData.selection === selection)
+        || connectedSelections.has(object.userData.flowRecipientContainer?.userData.selection));
       // A regular selected sphere remains fully lit. An instanced batch must
       // dim as one draw call; its selected wallet stays explicit via the halo.
       if ((selectedObjects.has(object) && !object.isInstancedMesh)
@@ -2660,9 +2719,18 @@ export class UniverseScene {
         };
         this.selectionFocusMaterials.push(state);
         object.userData.secondaryRoleHighlight = Boolean(secondaryRole);
-        if (secondaryRole) {
+        object.userData.secondaryConnectionHighlight = connected;
+        if (connected) {
+          if (state.shellOpacity != null) material.uniforms.shellOpacity.value = state.shellOpacity;
+          else {
+            material.opacity = Math.min(state.opacity, .68);
+            if (Number.isFinite(state.emissiveIntensity)) material.emissiveIntensity = Math.max(state.emissiveIntensity, .22);
+            material.transparent = true;
+            material.depthWrite = false;
+          }
+        } else if (secondaryRole) {
           if (state.shellOpacity != null) {
-            material.uniforms.shellOpacity.value = state.shellOpacity * 0.18;
+            material.uniforms.shellOpacity.value = state.shellOpacity * (object.userData.roleShimmer ? 0.72 : 0.18);
           } else {
             if (Number.isFinite(state.emissiveIntensity)) material.emissiveIntensity = Math.max(0.02,state.emissiveIntensity*0.28);
             material.opacity = Math.min(state.opacity,0.28);
@@ -2670,7 +2738,7 @@ export class UniverseScene {
             material.depthWrite = false;
           }
         } else if (!selection && !focusGroup && object.userData.roleShimmer && state.shellOpacity != null) {
-          material.uniforms.shellOpacity.value = state.shellOpacity * 0.65;
+          material.uniforms.shellOpacity.value = state.shellOpacity;
         } else if (matchesGroup && (object.userData.nestedPickContainer || object.userData.keepTransparency)) {
           // The Burn aggregate is also the transparent container for its
           // non-duplicating inner breakdown. Never turn that envelope solid
@@ -2712,9 +2780,11 @@ export class UniverseScene {
   }
 
   restoreSelectionFocus() {
+    for (const pulse of this.flowPulses || []) pulse.sprite.userData.focusAttenuation = 1;
     this.selectionFocusMaterials.forEach((state) => {
       const { material } = state;
       if(state.object)state.object.userData.secondaryRoleHighlight=false;
+      if(state.object)state.object.userData.secondaryConnectionHighlight=false;
       if (state.shellOpacity != null && material.uniforms?.shellOpacity) {
         material.uniforms.shellOpacity.value = state.shellOpacity;
       }
@@ -2850,6 +2920,25 @@ export class UniverseScene {
     this.onLabels?.(positions);
   }
 
+  updateFlowPulses(elapsed) {
+    for (const pulse of this.flowPulses || []) {
+      const age=elapsed-(pulse.startedAt||0)-pulse.delay;
+      if(age<0||Math.floor(age/pulse.period)>=(pulse.maxCycles??Infinity)){
+        pulse.sprite.visible=false;pulse.sprite.material.opacity=0;continue;
+      }
+      const phase = age % pulse.period;
+      pulse.sprite.visible = !reducedMotion && phase < pulse.travel;
+      if (!pulse.sprite.visible) continue;
+      const progress = phase / pulse.travel;
+      if(pulse.visibleRanges&&!pulse.visibleRanges.some(([start,end])=>progress>=start&&progress<=end)){
+        pulse.sprite.visible=false;continue;
+      }
+      pulse.sprite.position.copy(pulse.curve.getPointAt(progress));
+      const fade = Math.min(1, (1 - progress) / .06);
+      pulse.sprite.material.opacity = (.1 + .85 * progress) * fade * pulse.sprite.userData.focusAttenuation;
+    }
+  }
+
   animate() {
     requestAnimationFrame(() => this.animate());
     const elapsed = this.clock.getElapsedTime();
@@ -2907,6 +2996,7 @@ export class UniverseScene {
       const glows = this.selectionHalo.userData.glowMeshes || [this.selectionHalo];
       glows.forEach((glow) => glow.scale.setScalar(glow.userData.baseRadius * pulse));
     }
+    this.updateFlowPulses(elapsed);
     this.controls.update();
     this.projectLabels();
     this.renderer.render(this.scene, this.camera);

@@ -64,6 +64,7 @@ export function normalizeFlowHistory(histories, config, receipts = new Map()) {
     if(Number(receipt.status)===0){tx.movements=[];continue;}
     tx.receiptChecked=true;
     tx.unknownAssetReturn=false;
+    tx.poolFunding=[];
     for(const log of receipt.logs||[]){
       const topic=key(log.topics?.[0]);
       if(key(log.address)===key(config.tokens.weth.address)&&log.topics?.length===2
@@ -81,6 +82,10 @@ export function normalizeFlowHistory(histories, config, receipts = new Map()) {
         if(tracked.has(to)&&!tracked.has(from))tx.unknownAssetReturn=true;
         continue;
       }
+      if(assets.get(asset).monetary&&assets.get(to)?.liquidity&&integer(log.data)>0n){
+        tx.poolFunding.push({pool:to,asset,symbol:assets.get(asset).symbol,decimals:assets.get(asset).decimals,
+          raw:String(integer(log.data)),logIndex:Number(log.logIndex||0)});
+      }
       if(!tracked.has(from)&&!tracked.has(to))continue;
       const raw=integer(log.data);if(raw<=0n)continue;
       tx.movements.push({hash:tx.hash,kind:"tokens",asset,from,to,raw:String(raw),order:Number(log.logIndex||0)});
@@ -92,7 +97,7 @@ export function normalizeFlowHistory(histories, config, receipts = new Map()) {
 export function computeMigrationOutflow(transactions, config, market, {complete=true,warnings=[],blockTag=null}={}) {
   const assets=flowAssets(config),tracked=new Set(config.v3.wallets.map(wallet=>key(wallet.address)));
   const source=key(config.v3.migration),excludedCult=new Set(config.v3.wallets.filter(wallet=>wallet.excludeCultTestBalance).map(wallet=>key(wallet.address)));
-  const cult=key(config.tokens.cult.address),inventory=new Map(),liquidityCustody=new Map(),payments=[],retained=[],review=[];
+  const cult=key(config.tokens.cult.address),inventory=new Map(),liquidityCustody=new Map(),payments=[],retained=[],review=[],internalTransfers=[];
   let gasRaw=0n,firstWithdrawalBlock=null;
   const state=id=>{if(!inventory.has(id))inventory.set(id,{total:0n,tagged:0n});return inventory.get(id);};
   const credit=(id,raw,tagged=0n)=>{const s=state(id);s.total+=raw;s.tagged+=minimum(raw,tagged);};
@@ -109,6 +114,12 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
     for(const row of movements){
       const raw=integer(row.raw);if(raw<=0n||!assets.has(row.asset))continue;
       const from=key(row.from),to=key(row.to);
+      const asset=assets.get(row.asset);
+      if(from!==to&&tracked.has(from)&&tracked.has(to)&&(asset.monetary||row.asset===cult)
+        && !(row.asset===cult&&(excludedCult.has(from)||excludedCult.has(to)))){
+        internalTransfers.push({hash:tx.hash,block:tx.block,timestamp:tx.timestamp,index:tx.index||0,
+          from,to,asset:row.asset,symbol:asset.symbol,decimals:asset.decimals,raw:String(raw),grossRaw:String(raw)});
+      }
       if(from===source&&tracked.has(to)&&to!==source){
         if(row.asset===cult&&!excludedCult.has(to)){
           credit(row.asset,raw,raw);firstWithdrawalBlock??=tx.block;
@@ -134,7 +145,8 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
       && returnedAssets.some(row=>!spent.some(out=>out.asset===row.asset));
     let fraction=10n**18n;
     if(conversion)for(const row of relevantInputs)fraction=minimum(fraction,row.tagged*10n**18n/row.raw);
-    const lpMint=incoming.some(row=>row.from===zero&&assets.get(row.asset).liquidity);
+    const mintedPools=[...new Set(incoming.filter(row=>row.from===zero&&assets.get(row.asset).liquidity).map(row=>row.asset))];
+    const lpMint=mintedPools.length>0;
     for(const row of incoming){
       let tagged=conversion?row.raw*fraction/10n**18n:0n;
       if(assets.get(row.asset).liquidity&&!conversion){
@@ -155,9 +167,10 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
       }
       if(row.tagged<=0n)continue;
       if(!asset.monetary)continue;
-      const record={hash:tx.hash,block:tx.block,timestamp:tx.timestamp,from:row.from,to:row.to,
+      const record={hash:tx.hash,block:tx.block,index:tx.index||0,timestamp:tx.timestamp,from:row.from,to:row.to,
         asset:row.asset,symbol:asset.symbol,decimals:asset.decimals,raw:String(row.tagged),grossRaw:String(row.raw)};
-      if(lpMint){retained.push(record);continue;}
+      if(lpMint){retained.push({...record,pools:mintedPools,
+        poolFunding:(tx.poolFunding||[]).filter(deposit=>mintedPools.includes(deposit.pool))});continue;}
       if(conversion)continue;
       // A non-empty contract call without an identified asset return can be
       // a purchase/bridge. Keep it reviewable, outside the confirmed total.
@@ -188,9 +201,23 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
   const recipientRows=[...recipients].map(([address,records])=>{const totals=groupRecords(records);
     return {address,totals,valueUsd:totals.reduce((sum,row)=>sum+row.valueUsd,0),transactions:records};
   }).sort((a,b)=>b.valueUsd-a.valueUsd||a.address.localeCompare(b.address));
+  // Keep observed internal steps separate from the external-payment ledger.
+  // Walk backwards in time from the paying wallets; no internal amount is
+  // added to the cumulative sphere or asserted to be a new external payment.
+  const needed=new Map();
+  const order=row=>BigInt(row.block)*1000000000n+BigInt(row.index||0);
+  for(const payment of [...payments,...retained]){const latest=order(payment);if(latest>(needed.get(payment.from)??-1n))needed.set(payment.from,latest);}
+  const provenance=[];
+  for(let index=internalTransfers.length-1;index>=0;index--){
+    const row=internalTransfers[index];
+    const latest=order(row);
+    if(firstWithdrawalBlock==null||row.block<firstWithdrawalBlock||latest>(needed.get(row.to)??-1n))continue;
+    provenance.push(row);if(latest>(needed.get(row.from)??-1n))needed.set(row.from,latest);
+  }
+  provenance.reverse();
   return {available:true,complete,blockTag,firstWithdrawalBlock,totals,recipients:recipientRows,transactions:payments,
     valueUsd:totals.reduce((sum,row)=>sum+row.valueUsd,0),valuationComplete:totals.every(row=>row.priced),
-    retainedLiquidity:groupRecords(retained),review,gasRaw:String(gasRaw),warnings,
+    retainedLiquidity:groupRecords(retained),liquidityDeposits:retained,review,internalTransfers:provenance,gasRaw:String(gasRaw),warnings,
     attribution:"Migration proceeds; unrelated funds spent first",valuation:"Cumulative token amounts at current prices"};
 }
 
