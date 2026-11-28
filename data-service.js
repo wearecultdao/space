@@ -9,14 +9,14 @@ import {
   UNISWAP_V2_PAIR_ABI,
   UNISWAP_V3_FACTORY_ABI,
   UNISWAP_V3_POOL_ABI
-} from "./config.js?v=20261127-v3-centre-hulls-ten";
+} from "./config.js?v=20261128-v3-team-migration";
 import {
   UNICRYPT_ACTIVE_ALLOCATION_FALLBACKS,
   UNICRYPT_ACTIVE_FALLBACK_BLOCK,
   UNICRYPT_WALLETS
-} from "./unicrypt-wallets.js?v=20261127-v3-centre-hulls-ten";
-import { createJsonClient } from "./request-client.js?v=20261127-v3-centre-hulls-ten";
-import { loadMigrationOutflow } from "./migration-flow-service.js?v=20261127-v3-centre-hulls-ten";
+} from "./unicrypt-wallets.js?v=20261128-v3-team-migration";
+import { createJsonClient } from "./request-client.js?v=20261128-v3-team-migration";
+import { loadMigrationOutflow } from "./migration-flow-service.js?v=20261128-v3-team-migration";
 
 const { ethers } = window;
 const UNICRYPT_SET = new Set(UNICRYPT_WALLETS.map((address) => address.toLowerCase()));

@@ -1,6 +1,6 @@
-import { CONFIG } from "./config.js?v=20261127-v3-centre-hulls-ten";
-import { createJsonClient } from "./request-client.js?v=20261127-v3-centre-hulls-ten";
-import { normalizeFlowHistory, computeMigrationOutflow, flowAssets } from "./migration-flow.js?v=20261127-v3-centre-hulls-ten";
+import { CONFIG } from "./config.js?v=20261128-v3-team-migration";
+import { createJsonClient } from "./request-client.js?v=20261128-v3-team-migration";
+import { normalizeFlowHistory, computeMigrationOutflow, flowAssets } from "./migration-flow.js?v=20261128-v3-team-migration";
 
 const request=createJsonClient({intervalMs:1200,attempts:2,timeoutMs:20000,
   maxCooldownWaitMs:15000,skipQueuedCooldown:false});

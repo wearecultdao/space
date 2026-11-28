@@ -1,4 +1,4 @@
-import { tightenSphereEnclosure } from "./supply-packing.js?v=20261127-v3-centre-hulls-ten";
+import { tightenSphereEnclosure } from "./supply-packing.js?v=20261128-v3-team-migration";
 
 // Integer token accounting. Reference assets never enter either token ledger.
 export const addressKey = (value) => String(value || "").trim().toLowerCase();

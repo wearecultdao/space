@@ -1,10 +1,10 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { CONFIG } from "./config.js?v=20261127-v3-centre-hulls-ten";
-import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261127-v3-centre-hulls-ten";
-import { packSpheres } from "./supply-packing.js?v=20261127-v3-centre-hulls-ten";
-import { addV3Space } from "./v3-scene.js?v=20261127-v3-centre-hulls-ten";
-import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection } from "./v3-model.js?v=20261127-v3-centre-hulls-ten";
+import { CONFIG } from "./config.js?v=20261128-v3-team-migration";
+import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261128-v3-team-migration";
+import { packSpheres } from "./supply-packing.js?v=20261128-v3-team-migration";
+import { addV3Space } from "./v3-scene.js?v=20261128-v3-team-migration";
+import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection } from "./v3-model.js?v=20261128-v3-team-migration";
 
 const COLORS = Object.freeze({
   cult: 0xff5252,
@@ -830,8 +830,8 @@ export class UniverseScene {
     groups.push(...curatedHolderGroups(address));
     const definition = CONFIG.v3.wallets.find((row) => row.address === address);
     if (definition) {
-      groups.push(definition.migration ? "migration" : "team");
-      if (definition.migrationRecipient) groups.push("migration");
+      groups.push("team");
+      if (definition.migration || definition.migrationRecipient) groups.push("migration");
     }
     if (atom.sharedZkfol > 0) groups.push("zkfol", "shared-v3");
     return [...new Set(groups)];

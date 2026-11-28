@@ -1,9 +1,9 @@
 import * as THREE from "three";
-import { CONFIG } from "./config.js?v=20261127-v3-centre-hulls-ten";
-import { packZkfolWallets } from "./v3-packing.js?v=20261127-v3-centre-hulls-ten";
-import { planFlowCircle, flowCirclePoint, flowCircleTangent, visibleFlowRanges } from "./flow-routing.js?v=20261127-v3-centre-hulls-ten";
-import { validateSpherePacking, createSphereCollisionQuery } from "./supply-packing.js?v=20261127-v3-centre-hulls-ten";
-import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary } from "./v3-model.js?v=20261127-v3-centre-hulls-ten";
+import { CONFIG } from "./config.js?v=20261128-v3-team-migration";
+import { packZkfolWallets } from "./v3-packing.js?v=20261128-v3-team-migration";
+import { planFlowCircle, flowCirclePoint, flowCircleTangent, visibleFlowRanges } from "./flow-routing.js?v=20261128-v3-team-migration";
+import { validateSpherePacking, createSphereCollisionQuery } from "./supply-packing.js?v=20261128-v3-team-migration";
+import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary } from "./v3-model.js?v=20261128-v3-team-migration";
 
 const VIOLET = 0xa28aff;
 const ASH = 0xa7adb0;
@@ -650,7 +650,7 @@ export function addV3Space(view, data, cultLayout) {
     const groups = ["zkfol", ...(row.role === "burn" ? ["zkfol-burn"] : []),
       ...(row.role === "pool" ? ["zkfol-pool"] : []),
       ...(row.role === "migration" || walletDefinition(row.address, CONFIG.v3.wallets)?.migrationRecipient ? ["migration"] : []),
-      ...(row.roles.length && row.role !== "migration" ? ["team"] : [])];
+      ...(row.roles.length ? ["team"] : [])];
     const color = row.role === "burn" ? ASH : VIOLET;
     const visual = { position: position.clone(), radius: row.radius, color };
     visuals.set(addressKey(row.address) || row.id, visual);
@@ -883,7 +883,7 @@ export function addV3Space(view, data, cultLayout) {
     const cultColor = cultHit.object.userData.selectionColor || cultHit.object.userData.instanceColor || cultVisual.color || 0xff5252;
     const pair = [{ ...cultVisual, color: cultColor }, ...(zkVisual.single?[]:[zkVisual])];
     if(zkVisual.single)(view.mergedWalletHits ||= new Map()).set(key,cultHit);
-    const linkedGroups = migration || migrationRecipient ? ["migration", ...(migrationRecipient ? ["team"] : [])]
+    const linkedGroups = migration || migrationRecipient ? ["migration", "team"]
       : ["shared-v3", ...(definition ? ["team"] : [])];
     if (Number.isInteger(cultHit.instanceId)) {
       cultHit.object.userData.instanceSelections[cultHit.instanceId] = selection;
@@ -907,7 +907,7 @@ export function addV3Space(view, data, cultLayout) {
       }
     }
     if (migration || migrationRecipient) {
-      addShimmer(view, view.supplyGroup, cultVisual.position, cultVisual.radius, ["migration", "cult-space"]);
+      addShimmer(view, view.supplyGroup, cultVisual.position, cultVisual.radius, ["migration", "team", "cult-space"]);
       view.groupFocusAnchors.set("migration", cultVisual.position.clone().lerp(zkVisual.position, 0.5));
     } else if (definition?.roles.length) {
       addShimmer(view, view.supplyGroup, cultVisual.position, cultVisual.radius, linkedGroups);

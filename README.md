@@ -16,7 +16,7 @@ An interactive 3D map of CULT, dCULT-backed holdings, zkFOL and community assets
 
 Search for a loaded wallet address, select a sphere to inspect its balances, or use the category and Guardian/allocation filters. **All** restores full colour; **X-Ray** reveals the internal structure.
 
-White role rims identify configured dev/team and migration relationships, including the external tax recipient and cumulative outflow reference. Related elements keep a softer rim when one is selected. External recipient markers do not imply a team role. Select a glowing connection to inspect its route and highlight its connected elements. A slow travelling light pulse indicates the flow direction; its timing is a visual cue rather than live transaction activity. The grey LP-funding pulse makes ten passes and then stops; its historical connection remains visible.
+White role rims identify configured dev/team and migration relationships, including the external tax recipient and cumulative outflow reference. The **Team** filter includes both token halves of the team-controlled migration contract. Related elements keep a softer rim when one is selected. External recipient markers do not imply a team role. Select a glowing connection to inspect its route and highlight its connected elements. A slow travelling light pulse indicates the flow direction; its timing is a visual cue rather than live transaction activity. The grey LP-funding pulse makes ten passes and then stops; its historical connection remains visible.
 
 Drag to orbit, Shift-drag to rotate the model around the viewing axis, and scroll to zoom. Left/right arrow keys move through external investments or the selected Burn aggregate and its components. Escape clears the selection.
 

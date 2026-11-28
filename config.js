@@ -72,7 +72,7 @@ export const CONFIG = Object.freeze({
     flowTarget: "0xed9ab5bc05a0152b9dc2f7902e8369af7bc18771",
     burns: Object.freeze(["0x000000000000000000000000000000000000dead"]),
     wallets: Object.freeze([
-      Object.freeze({ address: "0xc0056cca2cd8a9891d411457c4cf8aa14931ade3", label: "Migration contract", roles: ["Migration"], migration: true }),
+      Object.freeze({ address: "0xc0056cca2cd8a9891d411457c4cf8aa14931ade3", label: "Migration contract", roles: ["Migration", "Team-controlled contract"], migration: true }),
       Object.freeze({ address: "0x254d9ba168d7deae34c0007b2a148e1b4bc4f1f5", label: "Deployer / team signer", roles: ["Deployer", "Team signer"], externalReference: true, excludeCultTestBalance: true }),
       Object.freeze({ address: "0x81fd28fdde64c358f719861c418e04f1a4159258", label: "Team · 4% LP tax recipient", roles: ["Team multisig · 2/2", "Tax source: zkFOL / WETH pool"], taxRecipient: true, externalReference: true }),
       Object.freeze({ address: "0x717869c941f2691af1338a8cade7690d0d846fce", label: "Migration CULT recipient", roles: ["Team signer", "CULT withdrawal recipient", "Migration-related CULT balance"], migrationRecipient: true, externalReference: true }),
