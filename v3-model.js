@@ -1,7 +1,46 @@
-import { tightenSphereEnclosure } from "./supply-packing.js?v=20261128-v3-team-migration";
+import { tightenSphereEnclosure } from "./supply-packing.js?v=20261129-space-provenance";
 
 // Integer token accounting. Reference assets never enter either token ledger.
 export const addressKey = (value) => String(value || "").trim().toLowerCase();
+
+// Keep the community contact on the remaining migration-linked CULT. Empty
+// balances never become substitute token bubbles or change wallet ownership.
+export function selectMigrationBridge(cultItems, zkfolItems, config) {
+  const recipient = config.wallets.find(wallet => wallet.migrationRecipient)?.address;
+  const addresses = [config.migration, recipient].filter(Boolean).map(addressKey);
+  const positive = row => {
+    if (!row || !(row.radius > 0)) return false;
+    if (row.amountRaw != null) return BigInt(row.amountRaw) > 0n;
+    return Number(row.amount ?? row.radius) > 0;
+  };
+  const find = (items, address) => items.find(row => addressKey(row.address) === address && positive(row));
+  const cult = addresses.map(address => find(cultItems, address)).find(Boolean);
+  if (!cult) return null;
+  const zkfol = find(zkfolItems, addressKey(cult.address))
+    || addresses.map(address => find(zkfolItems, address)).find(Boolean);
+  return zkfol ? { cult, zkfol, recipientAnchor: addressKey(cult.address) === addressKey(recipient) } : null;
+}
+
+// An external monetary balance may touch its remaining native token half,
+// while staying out of CULT and out of the conserved zkFOL token ledger.
+export function dockReferenceToHolder(holder, radius, nativeEnvelope, cultEnvelope, obstacles = []) {
+  if (!holder || !(radius > 0)) return null;
+  const center = holder.position;
+  const delta = { x:center.x-nativeEnvelope.center.x, y:center.y-nativeEnvelope.center.y, z:center.z-nativeEnvelope.center.z };
+  const length = Math.hypot(delta.x,delta.y,delta.z);
+  const directions = [length>1e-12 ? { x:delta.x/length, y:delta.y/length, z:delta.z/length } : {x:1,y:0,z:0}];
+  for (let index=0;index<2048;index++) {
+    const y=1-2*(index+.5)/2048, radial=Math.sqrt(1-y*y);
+    directions.push({x:Math.cos(index*2.399963229728653)*radial,y,z:Math.sin(index*2.399963229728653)*radial});
+  }
+  const distance = (a,b) => Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z);
+  const candidates = directions.map(direction=>({x:center.x+direction.x*(holder.radius+radius),
+    y:center.y+direction.y*(holder.radius+radius),z:center.z+direction.z*(holder.radius+radius)}))
+    .filter(position=>distance(position,cultEnvelope.center)>=radius+cultEnvelope.radius+1e-7
+      && obstacles.every(obstacle=>distance(position,obstacle.position)>=radius+obstacle.radius-1e-7));
+  candidates.sort((a,b)=>distance(b,nativeEnvelope.center)-distance(a,nativeEnvelope.center));
+  return candidates[0]||null;
+}
 
 // CULT-side migration links are annotations, not members of the zkFOL hull.
 // Use atom ids so the zkFOL half of the same wallet remains included.

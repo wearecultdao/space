@@ -28,13 +28,19 @@ CULT and zkFOL have separate supply spheres, overview panels and legends. When b
 
 Ordinary wallets holding both assets appear once in the overlap, coloured by their highest-value holding. The migration contract and migration recipient retain separate token bubbles. Their CULT balances remain in the CULT ledger and do not enlarge the violet envelope or increase the zkFOL overview value. The deployer's direct CULT test balance is explicitly excluded from the map.
 
+The contact follows the remaining migration-linked CULT: first the migration contract, then its recipient if the contract is empty. Cards preserve the actual owner of each token half. When both CULT sides are empty, monetary assets can dock to the remaining linked zkFOL half without entering either token ledger. Fully emptied wallets remain only as tiny historical connection endpoints. Without migration-linked CULT, the supply spheres overlap only as needed for shared holders. Both burn regions use the same ash-grey material, transparency and rim.
+
 Every loaded positive holder remains represented, including dust. Missing holder data is shown as unindexed supply rather than invented wallets.
 
 ## Community assets and outflows
 
+The **Treasury Safeguard** multisig, `0x4Dd03F9cfcCB6dE93346852Fd7B2031d2fAC72be`, is monitored alongside community investments. It stays hidden while confirmed empty and appears when funded with priced assets. Its funding source is not restricted. CULT and dCULT held there remain non-additive references to their original supply.
+
 External investment bubbles combine the configured assets for each proposal, including positions spread across wallets or networks. CULT already represented inside its supply remains a non-additive reference outside it.
 
 The detached migration-outflow sphere represents cumulative realised ETH, WETH and stablecoin payments to addresses outside the known migration/team wallets. Recipient ownership is not inferred from transfers alone. Internal transfers, swaps, LP deposits and gas are excluded. Attribution follows migration-derived proceeds, treating unrelated funding as spent first when balances mix. Small selectable wallet markers form a compact cluster inside the transparent outflow sphere and identify the first external recipients. They do not add value to the outer aggregate, and forwarding onward does not add to the total. Connection widths follow each route's relative value. Preceding transfers between migration/team wallets are shown as separate, selectable connections with their observed amounts and transaction links. These internal steps never increase the outflow total.
+
+A separate amber connection identifies receipt-confirmed CULT-pool sales and the monetary proceeds received by migration/team wallets. The source must be a real swap in the configured CULT/WETH pool with attributed migration CULT input; receiving ETH alone is insufficient. These conversion records never increase external-outflow totals. Selecting the connection shows its amounts, source pool, recipient and transaction links.
 
 Outflow valuation uses cumulative token quantities at current prices. It is a historical reference, separate from both token supply spheres and from current recipient balances.
 

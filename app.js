@@ -1,8 +1,8 @@
-import { CONFIG } from "./config.js?v=20261128-v3-team-migration";
-import { fallbackUniverseData, loadUniverseData, reloadMigrationOutflow } from "./data-service.js?v=20261128-v3-team-migration";
-import { UniverseScene } from "./scene.js?v=20261128-v3-team-migration";
-import { zkfolOverview } from "./v3-scene.js?v=20261128-v3-team-migration";
-import { retainOutflowHistory } from "./migration-flow.js?v=20261128-v3-team-migration";
+import { CONFIG } from "./config.js?v=20261129-space-provenance";
+import { fallbackUniverseData, loadUniverseData, reloadMigrationOutflow } from "./data-service.js?v=20261129-space-provenance";
+import { UniverseScene } from "./scene.js?v=20261129-space-provenance";
+import { zkfolOverview } from "./v3-scene.js?v=20261129-space-provenance";
+import { retainOutflowHistory } from "./migration-flow.js?v=20261129-space-provenance";
 
 const dom = {
   status: document.getElementById("data-status"),
@@ -173,7 +173,7 @@ function selectionForView(view) {
       metrics: [
         ["Wallets", data.lm.wallets.length],
         ["Assets", data.lm.wallets.reduce((sum, wallet) => sum + wallet.assets.length, 0)],
-        ["V3-Positions-NFTs", data.lm.wallets.reduce((sum, wallet) => sum + wallet.positionCount, 0)],
+        ["LP position NFTs", data.lm.wallets.reduce((sum, wallet) => sum + wallet.positionCount, 0)],
         ["Active", data.lm.wallets.reduce((sum, wallet) => sum + (wallet.activePositionCount || 0), 0)]
       ]
     };
@@ -347,9 +347,11 @@ function updateStatus(data) {
   const zkfolComplete = Boolean(data.zkfol?.available && data.zkfol.completeness?.complete);
   const complete = cultComplete && zkfolComplete;
   const portfolio = data.portfolio;
-  const references = portfolio?.references || [];
+  const allReferences = portfolio?.references || [];
+  const references = allReferences.filter((row) => !(row.hideWhenEmpty && row.valuationStatus === "empty"));
+  const configuredCount = (portfolio?.configuredCount ?? allReferences.length) - (allReferences.length - references.length);
   const portfolioSummary = portfolio ? [
-    `Portfolio: ${references.filter((row) => row.valueUsd > 0).length} / ${portfolio.configuredCount ?? references.length} positions valued`,
+    `Portfolio: ${references.filter((row) => row.valueUsd > 0).length} / ${configuredCount} positions valued`,
     ...references.filter((row) => !(row.valueUsd > 0)).map((row) => `${row.label}: ${row.valuationStatus === "empty" ? "no current balance" : row.valuationStatus === "unpriced" ? "balance loaded; price unavailable" : "balance data unavailable"}`)
   ].join("\n") : null;
   const portfolioButton = dom.groupButtons.find((button) => button.dataset.focusGroup === "portfolio");

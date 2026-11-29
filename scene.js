@@ -1,10 +1,10 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { CONFIG } from "./config.js?v=20261128-v3-team-migration";
-import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261128-v3-team-migration";
-import { packSpheres } from "./supply-packing.js?v=20261128-v3-team-migration";
-import { addV3Space } from "./v3-scene.js?v=20261128-v3-team-migration";
-import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection } from "./v3-model.js?v=20261128-v3-team-migration";
+import { CONFIG } from "./config.js?v=20261129-space-provenance";
+import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261129-space-provenance";
+import { packSpheres } from "./supply-packing.js?v=20261129-space-provenance";
+import { addV3Space } from "./v3-scene.js?v=20261129-space-provenance";
+import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection } from "./v3-model.js?v=20261129-space-provenance";
 
 const COLORS = Object.freeze({
   cult: 0xff5252,
@@ -756,7 +756,7 @@ export class UniverseScene {
         valueUsd: data.lm.valueUsd,
         metrics: [
           ["Wallets", data.lm.wallets.length],
-          ["V3 position NFTs", data.lm.wallets.reduce((sum, wallet) => sum + (wallet.positionCount || 0), 0)],
+          ["LP position NFTs", data.lm.wallets.reduce((sum, wallet) => sum + (wallet.positionCount || 0), 0)],
           ["Active", data.lm.wallets.reduce((sum, wallet) => sum + (wallet.activePositionCount || 0), 0)]
         ]
       }
@@ -959,7 +959,7 @@ export class UniverseScene {
     const recipientAddress = CONFIG.v3.wallets.find((wallet) => wallet.migrationRecipient)?.address;
     const recipientAtom = model.atoms.find((atom) => String(atom.address || "").toLowerCase() === recipientAddress);
     const migrationAtom = model.atoms.find((atom) => String(atom.address || "").toLowerCase() === CONFIG.v3.migration);
-    const migrationPair = recipientAtom && migrationAtom ? [recipientAtom, migrationAtom] : [];
+    const migrationPair = [recipientAtom, migrationAtom].filter(Boolean);
     const migrationPairIds = new Set(migrationPair.map((atom) => atom.id));
     const contactFirst = [...migrationPair].sort((a, b) => b.amount - a.amount || a.id.localeCompare(b.id))[0];
     const sharedZk = new Map(data.zkfol?.available ? buildZkfolSupply(data.zkfol,CONFIG.v3).atoms
@@ -1713,7 +1713,9 @@ export class UniverseScene {
         kind: "portfolio-reference",
         kicker: "EXTERNAL VALUE REFERENCE",
         title: reference.label,
-        description: "One value-scaled reference bubble orbiting the Burn–Pool contact equator. It does not add assets to the conserved CULT maximum-supply packing.",
+        description: reference.kind === "treasury-safeguard"
+          ? "Community multisig for safeguarding treasury assets during migration. Its current holdings form this external reference; CULT and dCULT remain counted once inside the CULT supply."
+          : "One value-scaled reference bubble orbiting the Burn–Pool contact equator. It does not add assets to the conserved CULT maximum-supply packing.",
         address: reference.addresses[0],
         addresses: reference.addresses,
         explorerUrl: reference.explorerUrl,
@@ -2226,7 +2228,7 @@ export class UniverseScene {
         valueUsd: wallet.valueUsd,
         metrics: [
           ["Assets", wallet.assets.length],
-          ["V3 position NFTs", wallet.positionCount || 0],
+          ["LP position NFTs", wallet.positionCount || 0],
           ["Active", wallet.activePositionCount || 0]
         ]
       };

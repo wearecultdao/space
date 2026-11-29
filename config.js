@@ -288,6 +288,24 @@ export const CONFIG = Object.freeze({
         assetRefs: Object.freeze([
           "base:0x99b2b1a2adb02b38222adcd057783d7e5d1fcc7d"
         ])
+      }),
+      Object.freeze({
+        id: "treasury-safeguard",
+        label: "Treasury Safeguard",
+        proposal: "Community treasury safeguard",
+        kind: "treasury-safeguard",
+        hideWhenEmpty: true,
+        balanceTokens: Object.freeze([
+          "0xf0f9d895aca5c8678f706fb8216fa22957685a13",
+          "0x2d77b594b9bbaed03221f7c63af8c4307432daf1",
+          "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+          "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+          "0xdac17f958d2ee523a2206206994597c13d831ec7",
+          "0x6b175474e89094c44da98b954eedeac495271d0f"
+        ]),
+        sources: Object.freeze([
+          Object.freeze({ network: "ethereum", address: "0x4dd03f9cfccb6de93346852fd7b2031d2fac72be" })
+        ])
       })
     ]),
     idriss: Object.freeze({

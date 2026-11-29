@@ -5,6 +5,7 @@ const integer = value => { try { return BigInt(value || 0); } catch { return 0n;
 const minimum = (a,b) => a < b ? a : b;
 const zero = "0x0000000000000000000000000000000000000000";
 export const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+export const V2_SWAP_TOPIC = "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822";
 const WETH_DEPOSIT="0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c";
 const WETH_WITHDRAWAL="0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65";
 
@@ -65,8 +66,18 @@ export function normalizeFlowHistory(histories, config, receipts = new Map()) {
     tx.receiptChecked=true;
     tx.unknownAssetReturn=false;
     tx.poolFunding=[];
+    tx.poolSwaps=[];
     for(const log of receipt.logs||[]){
       const topic=key(log.topics?.[0]);
+      if(key(log.address)===key(config.protocol.cultWethPair)&&topic===V2_SWAP_TOPIC
+        &&/^0x[0-9a-f]{256}$/i.test(log.data||"")){
+        const amounts=Array.from({length:4},(_,index)=>integer(`0x${log.data.slice(2+index*64,66+index*64)}`));
+        const cultIndex=key(config.tokens.cult.address)<key(config.tokens.weth.address)?0:1;
+        const cultIn=amounts[cultIndex],wethOut=amounts[2+1-cultIndex];
+        if(cultIn>0n&&wethOut>0n)tx.poolSwaps.push({pool:key(log.address),cultInRaw:String(cultIn),
+          wethOutRaw:String(wethOut),logIndex:Number(log.logIndex||0)});
+        continue;
+      }
       if(key(log.address)===key(config.tokens.weth.address)&&log.topics?.length===2
         &&[WETH_DEPOSIT,WETH_WITHDRAWAL].includes(topic)){
         const owner=`0x${log.topics[1].slice(-40)}`.toLowerCase();
@@ -97,7 +108,7 @@ export function normalizeFlowHistory(histories, config, receipts = new Map()) {
 export function computeMigrationOutflow(transactions, config, market, {complete=true,warnings=[],blockTag=null}={}) {
   const assets=flowAssets(config),tracked=new Set(config.v3.wallets.map(wallet=>key(wallet.address)));
   const source=key(config.v3.migration),excludedCult=new Set(config.v3.wallets.filter(wallet=>wallet.excludeCultTestBalance).map(wallet=>key(wallet.address)));
-  const cult=key(config.tokens.cult.address),inventory=new Map(),liquidityCustody=new Map(),payments=[],retained=[],review=[],internalTransfers=[];
+  const cult=key(config.tokens.cult.address),inventory=new Map(),liquidityCustody=new Map(),payments=[],retained=[],review=[],internalTransfers=[],poolRealizations=[];
   let gasRaw=0n,firstWithdrawalBlock=null;
   const state=id=>{if(!inventory.has(id))inventory.set(id,{total:0n,tagged:0n});return inventory.get(id);};
   const credit=(id,raw,tagged=0n)=>{const s=state(id);s.total+=raw;s.tagged+=minimum(raw,tagged);};
@@ -147,6 +158,11 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
     if(conversion)for(const row of relevantInputs)fraction=minimum(fraction,row.tagged*10n**18n/row.raw);
     const mintedPools=[...new Set(incoming.filter(row=>row.from===zero&&assets.get(row.asset).liquidity).map(row=>row.asset))];
     const lpMint=mintedPools.length>0;
+    const cultPoolInputs=spent.filter(row=>row.asset===cult&&row.to===key(config.protocol.cultWethPair));
+    const provenSales=tx.receiptChecked&&!lpMint?(tx.poolSwaps||[]):[];
+    const poolCultIn=provenSales.reduce((sum,row)=>sum+integer(row.cultInRaw),0n);
+    const poolTaggedIn=cultPoolInputs.reduce((sum,row)=>sum+row.tagged,0n);
+    const poolFraction=poolCultIn>0n?minimum(fraction,poolTaggedIn*10n**18n/poolCultIn):0n;
     for(const row of incoming){
       let tagged=conversion?row.raw*fraction/10n**18n:0n;
       if(assets.get(row.asset).liquidity&&!conversion){
@@ -158,6 +174,15 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
         }
       }
       credit(row.asset,row.raw,tagged);
+      const realised=minimum(tagged,row.raw*poolFraction/10n**18n);
+      if(realised>0n&&assets.get(row.asset).monetary){
+        poolRealizations.push({hash:tx.hash,block:tx.block,index:tx.index||0,timestamp:tx.timestamp,
+          from:key(config.protocol.cultWethPair),to:row.to,pool:key(config.protocol.cultWethPair),
+          sellers:[...new Set(cultPoolInputs.filter(input=>input.tagged>0n).map(input=>input.from))],
+          asset:row.asset,symbol:assets.get(row.asset).symbol,decimals:assets.get(row.asset).decimals,
+          raw:String(realised),grossRaw:String(row.raw),cultInRaw:String(minimum(poolTaggedIn,poolCultIn)),
+          poolWethOutRaw:String(provenSales.reduce((sum,sale)=>sum+integer(sale.wethOutRaw),0n))});
+      }
     }
     for(const row of spent){
       const asset=assets.get(row.asset);
@@ -207,6 +232,9 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
   const needed=new Map();
   const order=row=>BigInt(row.block)*1000000000n+BigInt(row.index||0);
   for(const payment of [...payments,...retained]){const latest=order(payment);if(latest>(needed.get(payment.from)??-1n))needed.set(payment.from,latest);}
+  for(const sale of poolRealizations)for(const address of [...sale.sellers,sale.to]){
+    const latest=order(sale);if(latest>(needed.get(address)??-1n))needed.set(address,latest);
+  }
   const provenance=[];
   for(let index=internalTransfers.length-1;index>=0;index--){
     const row=internalTransfers[index];
@@ -217,14 +245,15 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
   provenance.reverse();
   return {available:true,complete,blockTag,firstWithdrawalBlock,totals,recipients:recipientRows,transactions:payments,
     valueUsd:totals.reduce((sum,row)=>sum+row.valueUsd,0),valuationComplete:totals.every(row=>row.priced),
-    retainedLiquidity:groupRecords(retained),liquidityDeposits:retained,review,internalTransfers:provenance,gasRaw:String(gasRaw),warnings,
+    retainedLiquidity:groupRecords(retained),liquidityDeposits:retained,poolRealizations,review,internalTransfers:provenance,gasRaw:String(gasRaw),warnings,
     attribution:"Migration proceeds; unrelated funds spent first",valuation:"Cumulative token amounts at current prices"};
 }
 
 // A failed refresh must not erase already loaded historical payments. This is
 // current-page state only; nothing is written to browser or disk storage.
 export function retainOutflowHistory(previous,next,market){
-  if(next?.complete||!previous?.available||!previous.transactions?.length)return next;
+  if(next?.complete||!previous?.available
+    ||!(previous.transactions?.length||previous.poolRealizations?.length||previous.liquidityDeposits?.length))return next;
   const reprice=rows=>(rows||[]).map(row=>{const price=Number(market[row.priceKey]||0);
     return{...row,priced:price>0,valueUsd:row.amount*price};});
   const totals=reprice(previous.totals);

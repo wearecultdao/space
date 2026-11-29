@@ -1,4 +1,4 @@
-import { packSpheres, validateSpherePacking } from "./supply-packing.js?v=20261128-v3-team-migration";
+import { packSpheres, validateSpherePacking } from "./supply-packing.js?v=20261129-space-provenance";
 
 // Use the same compact-sizing policy as CULT: retry landmark placement at
 // one fixed radius, never multiply the shell to force an otherwise empty gap.

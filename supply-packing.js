@@ -847,7 +847,7 @@ function normalizeOptions(options = {}) {
   return settings;
 }
 
-function normalizeItems(items) {
+function normalizeItems(items, { allowForwardContacts = false } = {}) {
   if (!Array.isArray(items)) throw new TypeError("items must be an array");
   const rows = items.map((item, originalIndex) => {
     if (!item || typeof item !== "object") throw new TypeError(`items[${originalIndex}] must be an object`);
@@ -1036,6 +1036,9 @@ function normalizeItems(items) {
   // larger (and therefore already placed) when the constrained sphere is
   // processed. Silently accepting a forward reference would turn a hard
   // geometric promise into a heuristic.
+  // Explicit relaxed-probe fallback preserves ids, amounts and radii while
+  // dropping landmark geometry, so forward ordering is irrelevant there.
+  if (allowForwardContacts) return rows;
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
     const row = rows[rowIndex];
     const forwardId = row.requiredContactIds.find((idKey) => (
@@ -4778,7 +4781,7 @@ function quantitativeCategoryProbe(items, options, error) {
 function relaxedProbePacking(probe, items, options, {
   error, targetRadius = null, attempts, retryReasons = [], exactOppositeTangentRadius = null
 }) {
-  normalizeItems(items);
+  normalizeItems(items, { allowForwardContacts: true });
   // Reuse the complete probe, not a partially placed failed replay. This
   // relaxes landmark geometry without dropping or resizing any holder.
   const offset = options.recenter ? scaled(probe.center, -1) : { x: 0, y: 0, z: 0 };
