@@ -813,6 +813,8 @@ export function addV3Space(view, data, cultLayout) {
     ].map(obstacle => detached ? { ...obstacle, radius: obstacle.radius + detachedPairGap(shellRadius) } : obstacle)
   }).position);
   const monetaryRecipient = (wallet) => !cultLinks.length && addressKey(wallet.address) === recipientAddress;
+  const taxWallet = CONFIG.v3.wallets.find((wallet) => wallet.taxRecipient);
+  const teamZkfol = visuals.get(taxWallet?.address);
   const referenceRows = info.wallets.filter((wallet) => {
     const definition = walletDefinition(wallet.address, CONFIG.v3.wallets);
     if (definition?.taxRecipient) return true;
@@ -821,7 +823,8 @@ export function addV3Space(view, data, cultLayout) {
       && !docked.some((row) => addressKey(row.address) === addressKey(wallet.address));
   })
     .map((wallet) => {
-      const taxRecipient = Boolean(walletDefinition(wallet.address, CONFIG.v3.wallets)?.taxRecipient);
+      const definition = walletDefinition(wallet.address, CONFIG.v3.wallets);
+      const taxRecipient = Boolean(definition?.taxRecipient);
       const taxCult = taxRecipient ? view.supplyDisplayProjection?.taxRecipientCult : null;
       const separateAssets = taxRecipient || monetaryRecipient(wallet);
       const assets = (wallet.assets || []).filter((asset) => {
@@ -831,22 +834,34 @@ export function addV3Space(view, data, cultLayout) {
       const valueUsd = assets.reduce((sum, asset) => sum + Number(asset.valueUsd || 0), 0)
         + Number(taxCult?.amount || 0) * Number(data.market.cultUsd || 0);
       const partner=monetaryRecipient(wallet)?visuals.get(addressKey(wallet.address))||visuals.get(CONFIG.v3.migration):null;
+      const deployer = Boolean(definition?.roles?.includes("Deployer"));
       const canScaleReference = valueScale || (taxRecipient && cultValue > 0);
-      return { wallet, assets, taxRecipient, taxCult, valueUsd, partner, radius: canScaleReference && valueUsd > 0 ? 7.6 * Math.cbrt(valueUsd / cultValue)
+      return { wallet, assets, taxRecipient, taxCult, valueUsd, partner, deployer, radius: canScaleReference && valueUsd > 0 ? 7.6 * Math.cbrt(valueUsd / cultValue)
         : monetaryRecipient(wallet) ? .025 : 0.12 };
     }).filter(row=>row.taxRecipient||!visuals.has(addressKey(row.wallet.address))||row.valueUsd>0);
   const dockPositions = new Map();
+  const recipientReference = referenceRows.find((row) => addressKey(row.wallet.address) === recipientAddress);
   const exteriorRows = [
     ...docked.map((row) => ({ address: row.address, radius: row.radius })),
     ...referenceRows.map((row) => ({ address: row.wallet.address, radius: row.radius,
-      detached: true, partner:row.partner }))
-  ].sort((first, second) => second.radius - first.radius || addressKey(first.address).localeCompare(addressKey(second.address)));
+      detached: true, partner: row.partner, deployer: row.deployer }))
+  ].sort((first, second) => Number(Boolean(first.deployer)) - Number(Boolean(second.deployer))
+    || second.radius - first.radius || addressKey(first.address).localeCompare(addressKey(second.address)));
   for (const row of exteriorRows) {
-    const touching=row.partner?dockReferenceToHolder(row.partner,row.radius,
-      {center:translation,radius:shellRadius},{center:cultLayout.center,radius:cultLayout.shellRadius},
-      [...packing.items.filter(item=>vector(item.position).distanceTo(row.partner.position)>1e-7),
-        ...(poolExterior?[poolExterior]:[]),...(cultLayout.poolExterior?[cultLayout.poolExterior]:[]),...dockedRows]):null;
-    const position = touching?vector(touching):dockPosition(row.radius, row.detached);
+    const recipientPosition = row.deployer ? dockPositions.get(recipientAddress) : null;
+    const recipientAnchor = recipientPosition && recipientReference
+      ? { position: recipientPosition, radius: recipientReference.radius + 0.06 } : null;
+    const anchors = row.deployer ? [recipientAnchor, teamZkfol] : [row.partner];
+    let placement = null;
+    for (const anchor of anchors.filter(Boolean)) {
+      const obstacles = [...packing.items, ...dockedRows,
+        ...(poolExterior ? [poolExterior] : []), ...(cultLayout.poolExterior ? [cultLayout.poolExterior] : [])]
+        .filter((item) => vector(item.position).distanceTo(anchor.position) > 1e-7);
+      placement = dockReferenceToHolder(anchor, row.radius,
+        { center: translation, radius: shellRadius }, { center: cultLayout.center, radius: cultLayout.shellRadius }, obstacles);
+      if (placement) break;
+    }
+    const position = placement ? vector(placement) : dockPosition(row.radius, row.detached);
     dockPositions.set(addressKey(row.address), position);
     dockedRows.push({ position, radius: row.radius, detached: Boolean(row.detached) });
   }
