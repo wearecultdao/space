@@ -3,8 +3,8 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { CONFIG } from "./config.js?v=20261129-space-provenance";
 import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261129-space-provenance";
 import { packSpheres } from "./supply-packing.js?v=20261129-space-provenance";
-import { addV3Space } from "./v3-scene.js?v=20261201-tax-recipient";
-import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection } from "./v3-model.js?v=20261201-tax-recipient";
+import { addV3Space } from "./v3-scene.js?v=20261201-migration-docking";
+import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection, isMigrationCultAnchor } from "./v3-model.js?v=20261201-migration-docking";
 
 const COLORS = Object.freeze({
   cult: 0xff5252,
@@ -960,8 +960,11 @@ export class UniverseScene {
     const burnAggregateId = burnAtoms[0]?.id ?? null;
     let unicryptAnchorId = null;
     const recipientAddress = CONFIG.v3.wallets.find((wallet) => wallet.migrationRecipient)?.address;
-    const recipientAtom = model.atoms.find((atom) => String(atom.address || "").toLowerCase() === recipientAddress);
-    const migrationAtom = model.atoms.find((atom) => String(atom.address || "").toLowerCase() === CONFIG.v3.migration);
+    const migrationAnchor = (address) => model.atoms.find((atom) => (
+      String(atom.address || "").toLowerCase() === address && isMigrationCultAnchor(atom)
+    ));
+    const recipientAtom = migrationAnchor(recipientAddress);
+    const migrationAtom = migrationAnchor(CONFIG.v3.migration);
     const migrationPair = [recipientAtom, migrationAtom].filter(Boolean);
     const migrationPairIds = new Set(migrationPair.map((atom) => atom.id));
     const contactFirst = [...migrationPair].sort((a, b) => b.amount - a.amount || a.id.localeCompare(b.id))[0];
@@ -2632,9 +2635,9 @@ export class UniverseScene {
     const flowTarget = this.interactive.find((object) => object.userData.selection?.kind === "flow-target"
       && String(object.userData.selection.address || "").toLowerCase() === normalized && this.isEffectivelyVisible(object));
     if (flowTarget) return { object: flowTarget, instanceId: null, distance: 0 };
-    const taxRecipient = this.interactive.find((object) => object.userData.selection?.kind === "tax-reference"
+    const roleReference = this.interactive.find((object) => object.userData.primaryWalletReference
       && String(object.userData.selection.address || "").toLowerCase() === normalized && this.isEffectivelyVisible(object));
-    if (taxRecipient) return { object: taxRecipient, instanceId: null, distance: 0 };
+    if (roleReference) return { object: roleReference, instanceId: null, distance: 0 };
     const merged=this.mergedWalletHits?.get(normalized);
     if(merged&&this.isEffectivelyVisible(merged.object))return {...merged,distance:0};
     const matches = (selection) => {

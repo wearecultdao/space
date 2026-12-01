@@ -3,8 +3,9 @@ import { tightenSphereEnclosure } from "./supply-packing.js?v=20261129-space-pro
 // Integer token accounting. Reference assets never enter either token ledger.
 export const addressKey = (value) => String(value || "").trim().toLowerCase();
 
-// Keep the community contact on the remaining migration-linked CULT. Empty
-// balances never become substitute token bubbles or change wallet ownership.
+// Sub-token remnants stay in the CULT ledger without anchoring the communities.
+export const isMigrationCultAnchor = (row) => BigInt(row?.amountRaw || "0") >= 10n ** 18n;
+
 export function selectMigrationBridge(cultItems, zkfolItems, config) {
   const recipient = config.wallets.find(wallet => wallet.migrationRecipient)?.address;
   const addresses = [config.migration, recipient].filter(Boolean).map(addressKey);
@@ -14,7 +15,7 @@ export function selectMigrationBridge(cultItems, zkfolItems, config) {
     return Number(row.amount ?? row.radius) > 0;
   };
   const find = (items, address) => items.find(row => addressKey(row.address) === address && positive(row));
-  const cult = addresses.map(address => find(cultItems, address)).find(Boolean);
+  const cult = addresses.map(address => find(cultItems, address)).find(isMigrationCultAnchor);
   if (!cult) return null;
   const zkfol = find(zkfolItems, addressKey(cult.address))
     || addresses.map(address => find(zkfolItems, address)).find(Boolean);

@@ -3,7 +3,7 @@ import { CONFIG } from "./config.js?v=20261129-space-provenance";
 import { packZkfolWallets } from "./v3-packing.js?v=20261129-space-provenance";
 import { planFlowCircle, flowCirclePoint, flowCircleTangent, visibleFlowRanges } from "./flow-routing.js?v=20261129-space-provenance";
 import { validateSpherePacking, createSphereCollisionQuery } from "./supply-packing.js?v=20261129-space-provenance";
-import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary, selectMigrationBridge, dockReferenceToHolder } from "./v3-model.js?v=20261201-tax-recipient";
+import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary, selectMigrationBridge, dockReferenceToHolder, isMigrationCultAnchor } from "./v3-model.js?v=20261201-migration-docking";
 
 const VIOLET = 0xa28aff;
 const ASH = 0xa7adb0;
@@ -319,6 +319,10 @@ export function addV3Space(view, data, cultLayout) {
   const cultByAddress = new Map([...(data.specials || []), ...(data.wallets || [])]
     .map((row) => [addressKey(row.address), row]));
   const zkByAddress = new Map(model.atoms.filter((row) => row.address).map((row) => [addressKey(row.address), row]));
+  const recipientAddress = CONFIG.v3.wallets.find((wallet) => wallet.migrationRecipient)?.address;
+  const cultLinks = [CONFIG.v3.migration, recipientAddress].map((address) => (
+    view.supplyPacking.items.find((row) => addressKey(row.address) === address)
+  )).filter(isMigrationCultAnchor);
   const balancesAt = (address) => {
     const key = addressKey(address);
     const cult = cultByAddress.get(key);
@@ -326,7 +330,11 @@ export function addV3Space(view, data, cultLayout) {
       dcult: Number(cult?.dcult || 0), zkfol: zkByAddress.get(key)?.amount || 0 };
   };
   const sharedAddresses = new Set([...zkByAddress.keys()].filter((key) => {
-    if (walletDefinition(key, CONFIG.v3.wallets)?.taxRecipient) return false;
+    const definition = walletDefinition(key, CONFIG.v3.wallets);
+    if (definition?.taxRecipient) return false;
+    if (definition?.migration || definition?.migrationRecipient) {
+      return cultLinks.some((row) => addressKey(row.address) === key);
+    }
     const balances = balancesAt(key);
     return balances.cult > 0 || balances.dcult > 0;
   }));
@@ -357,7 +365,6 @@ export function addV3Space(view, data, cultLayout) {
   const internal = rows.filter((row) => !row.dock&&!singleShared.has(addressKey(row.address)));
   if (!internal.length) return null;
   const packing = packZkfolWallets(internal, { seed: `zkfol:${data.blockTag || "index"}` });
-  const cultMigration = view.supplyPacking.items.find((row) => addressKey(row.address) === CONFIG.v3.migration);
   const localCenter = vector(packing.center);
   let shellRadius = packing.radius;
   const migrationRow = packing.items.find((row) => row.role === "migration");
@@ -460,9 +467,6 @@ export function addV3Space(view, data, cultLayout) {
       : radiusFor(info.pool.tokenAmount)
     : 0;
   const nativeCore = packing.items.filter((row) => row !== pool);
-  const recipientAddress = CONFIG.v3.wallets.find((wallet) => wallet.migrationRecipient)?.address;
-  const recipientCult = view.supplyPacking.items.find((row) => addressKey(row.address) === recipientAddress);
-  const cultLinks = [cultMigration, recipientCult].filter(Boolean);
   const mergedReferences=[...singleShared.values()].map(({cultRow})=>cultRow);
   let boundaryEnclosure=null;
   // Fit the native body first. Shared holders must find free boundary slots
@@ -740,12 +744,12 @@ export function addV3Space(view, data, cultLayout) {
       ...(poolExterior ? [poolExterior] : []), ...(cultLayout.poolExterior ? [cultLayout.poolExterior] : []), ...dockedRows
     ].map(obstacle => detached ? { ...obstacle, radius: obstacle.radius + detachedPairGap(shellRadius) } : obstacle)
   }).position);
-  const monetaryRecipient = (wallet) => !cultLinks.length && walletDefinition(wallet.address, CONFIG.v3.wallets)?.migrationRecipient;
+  const monetaryRecipient = (wallet) => !cultLinks.length && addressKey(wallet.address) === recipientAddress;
   const referenceRows = info.wallets.filter((wallet) => {
     const definition = walletDefinition(wallet.address, CONFIG.v3.wallets);
     if (definition?.taxRecipient) return true;
-    return definition?.externalReference && !cultHolderHit(view, wallet.address)
-      && (!visuals.has(addressKey(wallet.address)) || monetaryRecipient(wallet))
+    return definition?.externalReference
+      && (monetaryRecipient(wallet) || (!cultHolderHit(view, wallet.address) && !visuals.has(addressKey(wallet.address))))
       && !docked.some((row) => addressKey(row.address) === addressKey(wallet.address));
   })
     .map((wallet) => {
@@ -862,6 +866,7 @@ export function addV3Space(view, data, cultLayout) {
         ...(wallet.roles.includes("Outflow tracking") ? [["Historical outflow", "Analysis pending"]] : [])]
     };
     const referenceMesh = addSphere(view, group, position, radius, taxRecipient || migrationRecipient ? OUTFLOW : VIOLET, selection, groups);
+    referenceMesh.userData.primaryWalletReference = taxRecipient || monetaryRecipient(wallet);
     const partner=referenceRows.find(row=>row.wallet===wallet)?.partner;
     if(partner&&Math.abs(position.distanceTo(partner.position)-radius-partner.radius)<1e-6){
       const pair=[partner,{position,radius,color:OUTFLOW}];
@@ -1158,8 +1163,19 @@ function addMigrationOutflow(view,data,{group,center,shellRadius,cultLayout,enve
   }
   const maximumValueUsd=Math.max(0,...sourceValues.values(),...flow.recipients.map(recipient=>recipient.valueUsd));
   let extent=center.distanceTo(position)+radius;
-  const walletHit=address=>cultHolderHit(view,address)||view.interactive.map(object=>({object}))
-    .find(hit=>addressKey(hit.object.userData.selection?.address)===addressKey(address)&&hit.object.parent===group);
+  const walletHit = (address) => {
+    const key = addressKey(address);
+    const matchesWallet = (object) => object.parent === group && addressKey(object.userData.selection?.address) === key;
+    const reference = view.interactive.find((object) => object.userData.primaryWalletReference && matchesWallet(object));
+    if (reference) return { object: reference };
+    const cultHit = cultHolderHit(view, address);
+    if (cultHit && (key !== CONFIG.v3.migration
+      || view.supplyPacking.items.some((row) => addressKey(row.address) === key && isMigrationCultAnchor(row)))) {
+      return cultHit;
+    }
+    const zkfol = view.interactive.find(matchesWallet);
+    return zkfol ? { object: zkfol } : cultHit;
+  };
   const transitTargets=[];
   for(const definition of CONFIG.v3.wallets.filter(wallet=>wallet.flowTransit)){
     const hit=walletHit(definition.address);
