@@ -3,7 +3,7 @@ import { CONFIG } from "./config.js?v=20261129-space-provenance";
 import { packZkfolWallets } from "./v3-packing.js?v=20261129-space-provenance";
 import { planFlowCircle, flowCirclePoint, flowCircleTangent, visibleFlowRanges } from "./flow-routing.js?v=20261129-space-provenance";
 import { validateSpherePacking, createSphereCollisionQuery } from "./supply-packing.js?v=20261129-space-provenance";
-import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary, selectMigrationBridge, dockReferenceToHolder } from "./v3-model.js?v=20261129-space-provenance";
+import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary, selectMigrationBridge, dockReferenceToHolder } from "./v3-model.js?v=20261201-tax-recipient";
 
 const VIOLET = 0xa28aff;
 const ASH = 0xa7adb0;
@@ -326,6 +326,7 @@ export function addV3Space(view, data, cultLayout) {
       dcult: Number(cult?.dcult || 0), zkfol: zkByAddress.get(key)?.amount || 0 };
   };
   const sharedAddresses = new Set([...zkByAddress.keys()].filter((key) => {
+    if (walletDefinition(key, CONFIG.v3.wallets)?.taxRecipient) return false;
     const balances = balancesAt(key);
     return balances.cult > 0 || balances.dcult > 0;
   }));
@@ -740,19 +741,28 @@ export function addV3Space(view, data, cultLayout) {
     ].map(obstacle => detached ? { ...obstacle, radius: obstacle.radius + detachedPairGap(shellRadius) } : obstacle)
   }).position);
   const monetaryRecipient = (wallet) => !cultLinks.length && walletDefinition(wallet.address, CONFIG.v3.wallets)?.migrationRecipient;
-  const referenceRows = info.wallets.filter((wallet) => walletDefinition(wallet.address, CONFIG.v3.wallets)?.externalReference
-    && !cultHolderHit(view, wallet.address)
-    && (!visuals.has(addressKey(wallet.address)) || monetaryRecipient(wallet))
-    && !docked.some((row) => addressKey(row.address) === addressKey(wallet.address)))
+  const referenceRows = info.wallets.filter((wallet) => {
+    const definition = walletDefinition(wallet.address, CONFIG.v3.wallets);
+    if (definition?.taxRecipient) return true;
+    return definition?.externalReference && !cultHolderHit(view, wallet.address)
+      && (!visuals.has(addressKey(wallet.address)) || monetaryRecipient(wallet))
+      && !docked.some((row) => addressKey(row.address) === addressKey(wallet.address));
+  })
     .map((wallet) => {
-      const assets = (wallet.assets || []).filter((asset) => (asset.symbol !== "CULT"
-        || !excludesCultTestBalance(wallet.address, CONFIG.v3))
-        && !(monetaryRecipient(wallet) && ["CULT","zkFOL"].includes(asset.symbol)));
-      const valueUsd = assets.reduce((sum, asset) => sum + Number(asset.valueUsd || 0), 0);
+      const taxRecipient = Boolean(walletDefinition(wallet.address, CONFIG.v3.wallets)?.taxRecipient);
+      const taxCult = taxRecipient ? view.supplyDisplayProjection?.taxRecipientCult : null;
+      const separateAssets = taxRecipient || monetaryRecipient(wallet);
+      const assets = (wallet.assets || []).filter((asset) => {
+        if (asset.symbol === "CULT" && excludesCultTestBalance(wallet.address, CONFIG.v3)) return false;
+        return !separateAssets || !["CULT", "zkFOL"].includes(asset.symbol);
+      });
+      const valueUsd = assets.reduce((sum, asset) => sum + Number(asset.valueUsd || 0), 0)
+        + Number(taxCult?.amount || 0) * Number(data.market.cultUsd || 0);
       const partner=monetaryRecipient(wallet)?visuals.get(addressKey(wallet.address))||visuals.get(CONFIG.v3.migration):null;
-      return { wallet, assets, valueUsd, partner, radius: valueScale && valueUsd > 0 ? 7.6 * Math.cbrt(valueUsd / cultValue)
+      const canScaleReference = valueScale || (taxRecipient && cultValue > 0);
+      return { wallet, assets, taxRecipient, taxCult, valueUsd, partner, radius: canScaleReference && valueUsd > 0 ? 7.6 * Math.cbrt(valueUsd / cultValue)
         : monetaryRecipient(wallet) ? .025 : 0.12 };
-    }).filter(row=>!visuals.has(addressKey(row.wallet.address))||row.valueUsd>0);
+    }).filter(row=>row.taxRecipient||!visuals.has(addressKey(row.wallet.address))||row.valueUsd>0);
   const dockPositions = new Map();
   const exteriorRows = [
     ...docked.map((row) => ({ address: row.address, radius: row.radius })),
@@ -824,10 +834,9 @@ export function addV3Space(view, data, cultLayout) {
     ...(poolExterior ? [poolExterior] : []), ...(cultLayout.poolExterior ? [cultLayout.poolExterior] : [])];
   // Team assets other than zkFOL are references. CULT stays in its original
   // ledger and never becomes a second counted amount in these external balls.
-  for (const { wallet, assets, valueUsd, radius } of referenceRows) {
+  for (const { wallet, assets, taxRecipient, taxCult, valueUsd, radius } of referenceRows) {
     const position = dockPositions.get(addressKey(wallet.address));
     const definition = walletDefinition(wallet.address, CONFIG.v3.wallets);
-    const taxRecipient = Boolean(definition?.taxRecipient);
     const migrationRecipient = Boolean(definition?.migrationRecipient);
     const groups = taxRecipient ? ["team", "tax-recipient"] : migrationRecipient ? ["migration", "team", "outflow"] : ["zkfol", "team"];
     const selection = {
@@ -835,7 +844,7 @@ export function addV3Space(view, data, cultLayout) {
       kicker: taxRecipient ? "TEAM WALLET · LP TAX RECIPIENT" : "TEAM WALLET", title: wallet.label,
       address: wallet.address, valueUsd,
       description: taxRecipient
-        ? "Recipient of the 4% tax from the zkFOL / WETH pool. These current wallet balances are outside the zkFOL sphere and excluded from its total value. They are shown separately from cumulative migration outflows."
+        ? "This multisig receives the 4% tax from the zkFOL / WETH pool. Its tracked proceeds are shown here alongside any CULT it holds. That CULT remains part of the CULT supply total."
         : migrationRecipient
         ? "The migration recipient's remaining assets, outside both token supply spheres. Confirmed CULT-pool sale proceeds are connected to their source; current balances and cumulative external outflows remain separate."
         : excludesCultTestBalance(wallet.address, CONFIG.v3)
@@ -844,7 +853,9 @@ export function addV3Space(view, data, cultLayout) {
       metrics: [["Wallet roles", wallet.roles.join(" · ")],
         ...(excludesCultTestBalance(wallet.address, CONFIG.v3) ? [["CULT test balance", "Excluded"]] : []),
         ...assets.map((asset) => [asset.symbol, { amount: asset.amount, symbol: asset.symbol }]),
-        ...(!assets.length ? [["Current tracked assets", wallet.assetsComplete ? "No positive balance" : "Unavailable"]] : []),
+        ...(taxCult?.cult > 0 ? [["CULT", { amount: taxCult.cult, symbol: "CULT" }]] : []),
+        ...(taxCult?.dcultClaim > 0 ? [["dCULT-backed CULT", { amount: taxCult.dcultClaim, symbol: "CULT" }]] : []),
+        ...(!assets.length && !taxCult ? [["Current tracked assets", wallet.assetsComplete ? "No positive balance" : "Unavailable"]] : []),
         ["Accounting", taxRecipient ? "External · excluded from zkFOL value" : "Reference · no added token supply"],
         ...(valueUsd <= 0 ? [["Display", "Role marker · not value-scaled"]] : []),
         ...(!wallet.assetsComplete ? [["Balances", "Partially available"]] : []),

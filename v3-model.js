@@ -137,12 +137,19 @@ export function excludesCultTestBalance(address, config) {
   return walletDefinition(address, config.wallets)?.excludeCultTestBalance === true;
 }
 
-// Keep the on-chain ledger intact, but omit explicitly excluded test CULT
-// from physical wallet volume. Do not turn it into another wallet or reserve.
-export function cultDisplayProjection(model, config) {
+// Keep the ledger intact while routing the tax recipient to its separate
+// role bubble and omitting explicitly excluded test CULT from wallet volume.
+export function cultDisplayProjection(model, config, showTaxRecipient = false) {
   let excludedCultRaw = 0n;
+  let taxRecipientCult = null;
   const atoms = model.atoms.flatMap((atom) => {
-    if (atom.role !== "holder" || !excludesCultTestBalance(atom.address, config)) return [atom];
+    if (atom.role !== "holder") return [atom];
+    const definition = walletDefinition(atom.address, config.wallets);
+    if (showTaxRecipient && definition?.taxRecipient) {
+      taxRecipientCult = atom;
+      return [];
+    }
+    if (!definition?.excludeCultTestBalance) return [atom];
     const cultRaw = BigInt(atom.cultRaw || "0");
     if (cultRaw === 0n) return [atom];
     excludedCultRaw += cultRaw;
@@ -151,11 +158,12 @@ export function cultDisplayProjection(model, config) {
     return [{ ...atom, cultRaw: "0", cult: 0, amountRaw: String(amountRaw),
       amount: Number(amountRaw) / 1e18, category: "dcult" }];
   });
-  const displayedRaw = atoms.reduce((sum, atom) => sum + BigInt(atom.amountRaw), 0n);
+  const displayedRaw = atoms.reduce((sum, atom) => sum + BigInt(atom.amountRaw),
+    BigInt(taxRecipientCult?.amountRaw || "0"));
   if (displayedRaw + excludedCultRaw !== BigInt(model.totalRaw)) {
     throw new Error("CULT display and excluded test balance do not match the ledger");
   }
-  return { atoms, displayedRaw: String(displayedRaw), excludedCultRaw: String(excludedCultRaw) };
+  return { atoms, displayedRaw: String(displayedRaw), excludedCultRaw: String(excludedCultRaw), taxRecipientCult };
 }
 
 export function buildZkfolSupply(data, config) {

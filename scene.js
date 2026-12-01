@@ -3,8 +3,8 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { CONFIG } from "./config.js?v=20261129-space-provenance";
 import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261129-space-provenance";
 import { packSpheres } from "./supply-packing.js?v=20261129-space-provenance";
-import { addV3Space } from "./v3-scene.js?v=20261129-space-provenance";
-import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection } from "./v3-model.js?v=20261129-space-provenance";
+import { addV3Space } from "./v3-scene.js?v=20261201-tax-recipient";
+import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection } from "./v3-model.js?v=20261201-tax-recipient";
 
 const COLORS = Object.freeze({
   cult: 0xff5252,
@@ -946,7 +946,10 @@ export class UniverseScene {
   addSupplyOverview(data) {
     const ledgerModel = buildSupplyAtoms(data);
     const model = buildSupplyPackingAtoms(ledgerModel, data);
-    const display = cultDisplayProjection(model, CONFIG.v3);
+    const taxRecipient = CONFIG.v3.wallets.find((wallet) => wallet.taxRecipient);
+    const showTaxRecipient = data.zkfol?.available && Number(data.zkfol.token?.totalSupplyRaw) > 0
+      && data.zkfol.wallets?.some((wallet) => wallet.address.toLowerCase() === taxRecipient?.address);
+    const display = cultDisplayProjection(model, CONFIG.v3, showTaxRecipient);
     this.supplyDisplayProjection = display;
     const total = Math.max(model.total, 1);
     const theoreticalRadius = 7.6;
@@ -2629,6 +2632,9 @@ export class UniverseScene {
     const flowTarget = this.interactive.find((object) => object.userData.selection?.kind === "flow-target"
       && String(object.userData.selection.address || "").toLowerCase() === normalized && this.isEffectivelyVisible(object));
     if (flowTarget) return { object: flowTarget, instanceId: null, distance: 0 };
+    const taxRecipient = this.interactive.find((object) => object.userData.selection?.kind === "tax-reference"
+      && String(object.userData.selection.address || "").toLowerCase() === normalized && this.isEffectivelyVisible(object));
+    if (taxRecipient) return { object: taxRecipient, instanceId: null, distance: 0 };
     const merged=this.mergedWalletHits?.get(normalized);
     if(merged&&this.isEffectivelyVisible(merged.object))return {...merged,distance:0};
     const matches = (selection) => {
