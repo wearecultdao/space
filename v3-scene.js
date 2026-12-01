@@ -3,7 +3,7 @@ import { CONFIG } from "./config.js?v=20261129-space-provenance";
 import { packZkfolWallets } from "./v3-packing.js?v=20261129-space-provenance";
 import { planFlowCircle, flowCirclePoint, flowCircleTangent, visibleFlowRanges } from "./flow-routing.js?v=20261129-space-provenance";
 import { validateSpherePacking, createSphereCollisionQuery } from "./supply-packing.js?v=20261129-space-provenance";
-import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary, selectMigrationBridge, dockReferenceToHolder, isMigrationCultAnchor } from "./v3-model.js?v=20261201-migration-docking";
+import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary, selectMigrationBridge, dockReferenceToHolder, isMigrationCultAnchor } from "./v3-model.js?v=20261201-separate-supplies";
 
 const VIOLET = 0xa28aff;
 const ASH = 0xa7adb0;
@@ -284,6 +284,78 @@ function moveCultHolder(row, hit, position) {
   }else hit.object.position.copy(position);
 }
 
+// Once migration no longer anchors the supplies, fit each shell independently.
+// Only the space needed to seat common holders may bring the shells together.
+function placeSeparateSupplies({ native, center, radius, cultLayout, cultRows, shared, poolWethRadius }) {
+  const cult = { center: cultLayout.center, radius: cultLayout.shellRadius };
+  const direction = center.clone().sub(cult.center).normalize();
+  if (direction.lengthSq() === 0) direction.set(1, 0, 0);
+  const pool = native.find((row) => row.role === "pool");
+  const identity = new THREE.Quaternion();
+  const centerAt = (overlap) => cult.center.clone().addScaledVector(direction, cult.radius + radius - overlap);
+  const trialAt = (target, rotation) => native.map((row) => ({ ...row,
+    position: row.position.clone().sub(center).applyQuaternion(rotation).add(target) }));
+  const reserveAt = (trial, target) => pool && poolWethRadius > 0 ? poolReservePlacement({
+    center: target, token: trial.find((row) => row.id === pool.id),
+    reserveRadius: poolWethRadius, otherReserve: cultLayout.poolExterior
+  }) : null;
+
+  if (shared.length) {
+    const sharedIds = new Set(shared.map((row) => row.id));
+    const cultCollides = createSphereCollisionQuery(cultRows.filter((row) => !sharedIds.has(row.id)), 1e-7);
+    const allCultCollides = createSphereCollisionQuery(cultRows, 1e-7);
+    const rotations = [identity];
+    for (let index = 0; index < 20; index += 1) {
+      const y = 1 - 2 * (index + 0.5) / 20;
+      const radial = Math.sqrt(1 - y * y);
+      const axis = new THREE.Vector3(Math.cos(index * 2.399963229728653) * radial, y,
+        Math.sin(index * 2.399963229728653) * radial);
+      rotations.push(new THREE.Quaternion().setFromUnitVectors(direction, axis));
+    }
+    const maximumOverlap = Math.min(cult.radius, radius) * 0.6;
+    const minimumOverlap = Math.min(maximumOverlap, Math.max(...shared.map((row) => row.radius)) * 2 + 0.04);
+    let partial = null;
+    for (let step = 0; step <= 4; step += 1) {
+      const overlap = minimumOverlap + (maximumOverlap - minimumOverlap) * step / 4;
+      const target = centerAt(overlap);
+      for (const rotation of rotations) {
+        const trial = trialAt(target, rotation);
+        if (trial.some((row) => cultCollides(row.position, row.radius)) || reserveAt(trial, target)?.clear === false) continue;
+        const nativeCollides = createSphereCollisionQuery(trial, 1e-7);
+        const zkfol = { center: target, radius };
+        const plan = placeSharedOnBoundary(shared, {
+          cult, zkfol, isClear: (p, r) => !cultCollides(p, r) && !nativeCollides(p, r), samples: 128
+        });
+        if (plan) return { center: target, trial, shared: plan };
+        if (trial.some((row) => allCultCollides(row.position, row.radius))) continue;
+        const subset = placeSharedOnBoundary(shared, { cult, zkfol, samples: 128, allowPartial: true,
+          isClear: (p, r) => !allCultCollides(p, r) && !nativeCollides(p, r) });
+        if (subset.length > (partial?.shared.length || 0)) partial = { center: target, trial, shared: subset };
+      }
+      if (maximumOverlap === minimumOverlap) break;
+    }
+    if (partial) {
+      const nativeCollides = createSphereCollisionQuery(partial.trial, 1e-7);
+      const plan = placeSharedOnBoundary(shared, {
+        cult, zkfol: { center: partial.center, radius },
+        isClear: (p, r) => !cultCollides(p, r) && !nativeCollides(p, r)
+      });
+      return plan ? { ...partial, shared: plan } : partial;
+    }
+  }
+
+  // Keep every original holder position if the joint boundary has no clear slots.
+  const target = centerAt(-0.8);
+  const trial = trialAt(target, identity);
+  const reserve = reserveAt(trial, target);
+  if (!reserve || reserve.clear) return { center: target, trial, shared: [] };
+  const otherReserve = cultLayout.poolExterior;
+  const axialGap = vector(reserve.position).sub(vector(otherReserve.position)).dot(direction);
+  const minimumGap = poolWethRadius + otherReserve.radius + reserve.minimumGap;
+  const safeTarget = target.addScaledVector(direction, minimumGap - axialGap + 1e-6);
+  return { center: safeTarget, trial: trialAt(safeTarget, identity), shared: [] };
+}
+
 export function zkfolOverview(data, model = null) {
   const info = data.zkfol;
   if (!info?.available) return {
@@ -389,15 +461,6 @@ export function addV3Space(view, data, cultLayout) {
   }
   const transformed = (position) => vector(position).sub(localCenter).applyQuaternion(rotation).add(translation);
   packing.items.forEach((row) => { row.position = transformed(row.position); });
-  if (!bridgeRows && singleShared.size) {
-    const native=fitNativeEnvelope(packing.items,translation);
-    const largestShared=Math.max(...[...singleShared.values()].map(({cultRow})=>cultRow.radius));
-    const distance=cultLayout.shellRadius+native.radius-2*largestShared-.02;
-    const direction=vector(native.center).sub(cultLayout.center).normalize();
-    const target=cultLayout.center.clone().addScaledVector(direction,Math.max(0,distance));
-    const shift=target.sub(vector(native.center));
-    packing.items.forEach(row=>row.position.add(shift));translation.add(shift);
-  }
   // Keep the migration touching point fixed while choosing a compact native
   // pose. CULT-side linked balances never enter the violet hull calculation.
   if(bridgeRow&&cultBridge){
@@ -424,8 +487,9 @@ export function addV3Space(view, data, cultLayout) {
     translation.sub(pivot).applyQuaternion(best.quaternion).add(pivot);
     packing.stats.overlapPoseOptimized=true;
   }
-  const positioningRows=[...packing.items,...[...singleShared.values()].map(({row})=>({...row,
-    position:bridgeRow?.position||translation,radius:bridgeRow?.radius||0}))];
+  const positioningRows = bridgeRows ? [...packing.items, ...[...singleShared.values()].map(({ row }) => ({
+    ...row, position: bridgeRow.position, radius: bridgeRow.radius
+  }))] : packing.items;
   for (const zkRow of positioningRows) {
     if (zkRow.role !== "holder" || !sharedAddresses.has(addressKey(zkRow.address))) continue;
     const single=singleShared.get(addressKey(zkRow.address));
@@ -471,7 +535,7 @@ export function addV3Space(view, data, cultLayout) {
   let boundaryEnclosure=null;
   // Fit the native body first. Shared holders must find free boundary slots
   // inside both communities, rather than dictate an oversized violet hull.
-  if (mergedReferences.length) {
+  if (bridgeRows && mergedReferences.length) {
     const fallback=fitNativeEnvelope([...nativeCore,...mergedReferences],translation);
     const nativeEnvelope=fitNativeEnvelope(packing.items,translation);
     const sharedIds=new Set(mergedReferences.map(row=>row.id));
@@ -562,7 +626,8 @@ export function addV3Space(view, data, cultLayout) {
     packing.stats.sharedBoundarySearch=search;
     packing.stats.nativeCoreRadiusWithoutShared=nativeEnvelope.radius;
   }
-  const envelopeCore = zkfolEnvelopeItems(nativeCore.length ? nativeCore : packing.items, mergedReferences, cultLinks);
+  const envelopeCore = zkfolEnvelopeItems(nativeCore.length ? nativeCore : packing.items,
+    bridgeRows ? mergedReferences : [], cultLinks);
   const enclosure = boundaryEnclosure||fitNativeEnvelope(envelopeCore, translation);
   translation = vector(enclosure.center);
   shellRadius = Math.max(enclosure.radius, pool?.radius || 0);
@@ -616,14 +681,16 @@ export function addV3Space(view, data, cultLayout) {
     if(plan){const positions=new Map(plan.map(row=>[row.id,row.position]));
       for(const {cultRow,hit}of singleShared.values())moveCultHolder(cultRow,hit,positions.get(cultRow.id));}
   }
-  if(!bridgeRows&&!mergedReferences.length){
-    const direction=translation.clone().sub(cultLayout.center);
-    const distance=direction.length(),minimumDistance=cultLayout.shellRadius+shellRadius+.8;
-    if(distance<minimumDistance){
-      if(distance<1e-9)direction.set(1,0,0);else direction.divideScalar(distance);
-      const shift=direction.multiplyScalar(minimumDistance-distance);
-      packing.items.forEach(row=>row.position.add(shift));translation.add(shift);
+  if (!bridgeRows) {
+    const separated = placeSeparateSupplies({ native: packing.items, center: translation, radius: shellRadius,
+      cultLayout, cultRows: view.supplyPacking.items, shared: mergedReferences, poolWethRadius });
+    translation = separated.center;
+    separated.trial.forEach((row, index) => { packing.items[index].position.copy(row.position); });
+    for (const row of separated.shared) {
+      const { cultRow, hit } = singleShared.get(addressKey(row.address));
+      moveCultHolder(cultRow, hit, row.position);
     }
+    packing.stats.sharedBoundaryCompactUsed = separated.shared.length === mergedReferences.length && mergedReferences.length > 0;
   }
   packing.stats.nativeEnvelopeOnly = true;
   packing.stats.nativeEnvelopeCount = packing.items.length;
@@ -632,7 +699,8 @@ export function addV3Space(view, data, cultLayout) {
   packing.stats.migrationBridgeCultAddress = cultBridge ? addressKey(cultBridge.address) : null;
   packing.stats.migrationBridgeZkfolAddress = bridgeRow ? addressKey(bridgeRow.address) : null;
   packing.stats.migrationBridgeViaRecipient = Boolean(bridgeRows?.recipientAnchor);
-  packing.stats.envelopeContributorIds = zkfolEnvelopeItems(packing.items, mergedReferences, cultLinks).map(item=>item.id);
+  packing.stats.envelopeContributorIds = zkfolEnvelopeItems(packing.items,
+    bridgeRows ? mergedReferences : [], cultLinks).map(item=>item.id);
   packing.stats.mergedHolderCount = mergedReferences.length;
   packing.stats.sharedBoundaryTargetCount=mergedReferences.length;
   packing.stats.sharedBoundaryDockedCount=mergedReferences.filter(row=>Math.abs(vector(row.position).distanceTo(translation)+row.radius-shellRadius)<1e-5).length;

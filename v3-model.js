@@ -54,7 +54,7 @@ export function zkfolEnvelopeItems(nativeItems, sharedItems = [], cultLinks = []
 // Plan shared wallets on the native zkFOL boundary, inside CULT as well.
 // Prefer the exact circle where both inset boundaries meet. If that circle
 // is obstructed, use another point on zkFOL's boundary within CULT.
-export function placeSharedOnBoundary(items, { cult, zkfol, isClear, samples = 512 }) {
+export function placeSharedOnBoundary(items, { cult, zkfol, isClear, samples = 512, allowPartial = false }) {
   const delta = { x:zkfol.center.x-cult.center.x, y:zkfol.center.y-cult.center.y, z:zkfol.center.z-cult.center.z };
   const distance = Math.hypot(delta.x,delta.y,delta.z);
   const axis = distance>1e-12 ? {x:delta.x/distance,y:delta.y/distance,z:delta.z/distance} : {x:1,y:0,z:0};
@@ -67,7 +67,10 @@ export function placeSharedOnBoundary(items, { cult, zkfol, isClear, samples = 5
   const rows=[...items].sort((a,b)=>b.radius-a.radius||String(a.id).localeCompare(String(b.id)));
   for(const item of rows){
     const a=cult.radius-item.radius, b=zkfol.radius-item.radius;
-    if(a<0||b<0||distance>a+b+1e-7)return null;
+    if(a<0||b<0||distance>a+b+1e-7){
+      if(allowPartial)continue;
+      return null;
+    }
     const candidates=[];
     if(distance>1e-12 && distance>=Math.abs(a-b)-1e-7){
       const along=(a*a-b*b+distance*distance)/(2*distance);
@@ -90,7 +93,10 @@ export function placeSharedOnBoundary(items, { cult, zkfol, isClear, samples = 5
     candidates.sort((p,q)=>boundaryGap(p)-boundaryGap(q)||sq(p,item.position)-sq(q,item.position));
     const position=candidates.find(p=>isClear(p,item.radius,item)
       && planned.every(other=>sq(p,other.position)>=(item.radius+other.radius-1e-7)**2));
-    if(!position)return null;
+    if(!position){
+      if(allowPartial)continue;
+      return null;
+    }
     planned.push({...item,position});
   }
   return planned;
