@@ -1,6 +1,6 @@
 import { CONFIG } from "./config.js?v=20261129-space-provenance";
 import { createJsonClient } from "./request-client.js?v=20261129-space-provenance";
-import { normalizeFlowHistory, computeMigrationOutflow, flowAssets } from "./migration-flow.js?v=20261129-space-provenance";
+import { normalizeFlowHistory, computeMigrationOutflow, flowAssets } from "./migration-flow.js?v=20261201-team-exchange-returns";
 
 const request=createJsonClient({intervalMs:1200,attempts:2,timeoutMs:20000,
   maxCooldownWaitMs:15000,skipQueuedCooldown:false});
@@ -69,10 +69,11 @@ export async function loadMigrationOutflow({blockTag,market,getReceipt,onProgres
   const preliminary=normalizeFlowHistory(histories,CONFIG);
   const tracked=new Set(CONFIG.v3.wallets.map(wallet=>wallet.address));
   const assets=flowAssets(CONFIG),receipts=new Map();
-  const candidates=preliminary.filter(tx=>tx.movements.some(row=>tracked.has(row.from)
+  const candidates=preliminary.filter(tx=>tx.movements.some(row=>(row.from===CONFIG.v3.flowTarget
+    &&tracked.has(row.to)&&assets.get(row.asset)?.monetary)||(tracked.has(row.from)
     &&((row.from!==CONFIG.v3.migration&&!tracked.has(row.to)
       &&(assets.get(row.asset)?.monetary||row.asset===CONFIG.tokens.cult.address))
-      ||(row.from===CONFIG.v3.migration&&tracked.has(row.to)&&row.asset===CONFIG.tokens.cult.address))));
+      ||(row.from===CONFIG.v3.migration&&tracked.has(row.to)&&row.asset===CONFIG.tokens.cult.address)))));
   if(getReceipt){
     // Canonical receipts disambiguate identical legacy transfer rows and LP
     // mints. Bound concurrency; receipt reads do not fetch holder pages.

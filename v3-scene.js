@@ -141,7 +141,7 @@ function addFlowConnection(group, {
   // Width follows the square root of each route's share, with a readable
   // minimum. A source-only tax annotation has no invented historical value.
   const share = valueUsd > 0 && maximumValueUsd > 0 ? Math.min(1, valueUsd / maximumValueUsd) : 0;
-  const width = sourceEnvelope.name === "Outflow cluster"
+  const width = sourceEnvelope.name === "Outflow cluster" && kind !== "exchange-return"
     ? Math.min(.015,Math.max(.005,Math.min(sourceSphere.radius,targetSphere.radius)*.18))
     : .04 + .05 * Math.sqrt(share);
   const routeSelection = route ? { space: "zkfol", kind: "flow-connection", ...route } : null;
@@ -356,6 +356,31 @@ function placeSeparateSupplies({ native, center, radius, cultLayout, cultRows, s
   return { center: safeTarget, trial: trialAt(safeTarget, identity), shared: [] };
 }
 
+function placeTeamPair({ token, outerRadius, center, radius, native, cultLayout, cultRows, poolExterior }) {
+  if (!token || !(outerRadius > 0)) return null;
+  const exteriorObstacles = [poolExterior, cultLayout.poolExterior].filter(Boolean);
+  const innerCollides = createSphereCollisionQuery([...native.filter((row) => row !== token),
+    ...cultRows, ...exteriorObstacles], 1e-7);
+  const outerCollides = createSphereCollisionQuery([...exteriorObstacles,
+    { position: cultLayout.center, radius: cultLayout.shellRadius }], 1e-7);
+  const directions = [token.position.clone().sub(center).normalize(), center.clone().sub(cultLayout.center).normalize()];
+  for (let index = 0; index < 1024; index += 1) {
+    const y = 1 - 2 * (index + 0.5) / 1024;
+    const radial = Math.sqrt(1 - y * y);
+    directions.push(new THREE.Vector3(Math.cos(index * 2.399963229728653) * radial, y,
+      Math.sin(index * 2.399963229728653) * radial));
+  }
+  for (const direction of directions) {
+    if (direction.lengthSq() === 0) continue;
+    const inner = center.clone().addScaledVector(direction, radius - token.radius);
+    const outer = center.clone().addScaledVector(direction, radius + outerRadius);
+    if (!innerCollides(inner, token.radius) && !outerCollides(outer, outerRadius)) {
+      return { inner, outer };
+    }
+  }
+  return null;
+}
+
 export function zkfolOverview(data, model = null) {
   const info = data.zkfol;
   if (!info?.available) return {
@@ -415,6 +440,13 @@ export function addV3Space(view, data, cultLayout) {
   view.supplyGroup.add(group);
   const cultValue = Number(data.tokens.cult.totalSupply || 0) * Number(data.market.cultUsd || 0);
   const valueScale = cultValue > 0 && info.unitUsd > 0;
+  const taxAddress = CONFIG.v3.wallets.find((wallet) => wallet.taxRecipient)?.address;
+  const taxWallet = info.wallets.find((wallet) => addressKey(wallet.address) === taxAddress);
+  const taxCult = view.supplyDisplayProjection?.taxRecipientCult;
+  const taxAssets = (taxWallet?.assets || []).filter((asset) => !["CULT", "zkFOL"].includes(asset.symbol));
+  const taxValueUsd = taxAssets.reduce((sum, asset) => sum + Number(asset.valueUsd || 0), 0)
+    + Number(taxCult?.amount || 0) * Number(data.market.cultUsd || 0);
+  const taxRadius = cultValue > 0 && taxValueUsd > 0 ? 7.6 * Math.cbrt(taxValueUsd / cultValue) : 0.12;
   const radiusFor = (amount) => 7.6 * Math.cbrt(Math.max(0, valueScale
     ? amount * info.unitUsd / cultValue : amount / model.total));
   const migration = model.atoms.find((row) => row.role === "migration");
@@ -692,6 +724,20 @@ export function addV3Space(view, data, cultLayout) {
     }
     packing.stats.sharedBoundaryCompactUsed = separated.shared.length === mergedReferences.length && mergedReferences.length > 0;
   }
+  const poolRow = pool;
+  let poolExterior = null;
+  if (poolRow && poolWethRadius > 0) {
+    const reserve = poolReservePlacement({ center: translation, token: poolRow,
+      reserveRadius: poolWethRadius, otherReserve: cultLayout.poolExterior });
+    if (!reserve.clear) throw new Error("LP ETH reserves must keep a positive surface gap");
+    poolExterior = { position: vector(reserve.position), radius: reserve.radius };
+    packing.stats.poolWethSurfaceGap = reserve.surfaceGap;
+    packing.stats.poolWethMinimumGap = reserve.minimumGap;
+  }
+  const teamToken = taxWallet ? packing.items.find((row) => addressKey(row.address) === taxAddress) : null;
+  const teamPair = placeTeamPair({ token: teamToken, outerRadius: taxRadius, center: translation, radius: shellRadius,
+    native: packing.items, cultLayout, cultRows: view.supplyPacking.items, poolExterior });
+  if (teamPair) teamToken.position.copy(teamPair.inner);
   packing.stats.nativeEnvelopeOnly = true;
   packing.stats.nativeEnvelopeCount = packing.items.length;
   packing.stats.migrationBridgeReferenceCount = 0;
@@ -795,16 +841,6 @@ export function addV3Space(view, data, cultLayout) {
   let externalExtent = shellRadius;
   const docked = rows.filter((row) => row.dock&&!singleShared.has(addressKey(row.address)));
   const dockedRows = [];
-  const poolRow = packing.items.find((row) => row.role === "pool");
-  let poolExterior = null;
-  if (poolRow && info.pool?.wethAmount > 0) {
-    const reserve = poolReservePlacement({ center:translation, token:poolRow,
-      reserveRadius:poolWethRadius, otherReserve:cultLayout.poolExterior });
-    if (!reserve.clear) throw new Error("LP ETH reserves must keep a positive surface gap");
-    poolExterior = { position:vector(reserve.position), radius:reserve.radius };
-    packing.stats.poolWethSurfaceGap = reserve.surfaceGap;
-    packing.stats.poolWethMinimumGap = reserve.minimumGap;
-  }
   const dockPosition = (radius, detached = false) => vector(dockOutsideCommunity({
     center: translation, shellRadius: shellRadius + (detached ? detachedMargin(shellRadius) : 0), radius, awayFrom: cultLayout.center,
     obstacles: [
@@ -813,8 +849,7 @@ export function addV3Space(view, data, cultLayout) {
     ].map(obstacle => detached ? { ...obstacle, radius: obstacle.radius + detachedPairGap(shellRadius) } : obstacle)
   }).position);
   const monetaryRecipient = (wallet) => !cultLinks.length && addressKey(wallet.address) === recipientAddress;
-  const taxWallet = CONFIG.v3.wallets.find((wallet) => wallet.taxRecipient);
-  const teamZkfol = visuals.get(taxWallet?.address);
+  const teamZkfol = visuals.get(taxAddress);
   const referenceRows = info.wallets.filter((wallet) => {
     const definition = walletDefinition(wallet.address, CONFIG.v3.wallets);
     if (definition?.taxRecipient) return true;
@@ -825,27 +860,26 @@ export function addV3Space(view, data, cultLayout) {
     .map((wallet) => {
       const definition = walletDefinition(wallet.address, CONFIG.v3.wallets);
       const taxRecipient = Boolean(definition?.taxRecipient);
-      const taxCult = taxRecipient ? view.supplyDisplayProjection?.taxRecipientCult : null;
-      const separateAssets = taxRecipient || monetaryRecipient(wallet);
-      const assets = (wallet.assets || []).filter((asset) => {
+      const assets = taxRecipient ? taxAssets : (wallet.assets || []).filter((asset) => {
         if (asset.symbol === "CULT" && excludesCultTestBalance(wallet.address, CONFIG.v3)) return false;
-        return !separateAssets || !["CULT", "zkFOL"].includes(asset.symbol);
+        return !monetaryRecipient(wallet) || !["CULT", "zkFOL"].includes(asset.symbol);
       });
-      const valueUsd = assets.reduce((sum, asset) => sum + Number(asset.valueUsd || 0), 0)
-        + Number(taxCult?.amount || 0) * Number(data.market.cultUsd || 0);
+      const valueUsd = taxRecipient ? taxValueUsd : assets.reduce((sum, asset) => sum + Number(asset.valueUsd || 0), 0);
       const partner=monetaryRecipient(wallet)?visuals.get(addressKey(wallet.address))||visuals.get(CONFIG.v3.migration):null;
       const deployer = Boolean(definition?.roles?.includes("Deployer"));
-      const canScaleReference = valueScale || (taxRecipient && cultValue > 0);
-      return { wallet, assets, taxRecipient, taxCult, valueUsd, partner, deployer, radius: canScaleReference && valueUsd > 0 ? 7.6 * Math.cbrt(valueUsd / cultValue)
-        : monetaryRecipient(wallet) ? .025 : 0.12 };
+      const radius = taxRecipient ? taxRadius : valueScale && valueUsd > 0 ? 7.6 * Math.cbrt(valueUsd / cultValue)
+        : monetaryRecipient(wallet) ? .025 : 0.12;
+      return { wallet, assets, taxRecipient, taxCult: taxRecipient ? taxCult : null, valueUsd, partner, deployer, radius };
     }).filter(row=>row.taxRecipient||!visuals.has(addressKey(row.wallet.address))||row.valueUsd>0);
   const dockPositions = new Map();
   const recipientReference = referenceRows.find((row) => addressKey(row.wallet.address) === recipientAddress);
   const exteriorRows = [
     ...docked.map((row) => ({ address: row.address, radius: row.radius })),
     ...referenceRows.map((row) => ({ address: row.wallet.address, radius: row.radius,
-      detached: true, partner: row.partner, deployer: row.deployer }))
-  ].sort((first, second) => Number(Boolean(first.deployer)) - Number(Boolean(second.deployer))
+      detached: true, partner: row.partner, deployer: row.deployer,
+      fixedPosition: row.taxRecipient ? teamPair?.outer : null }))
+  ].sort((first, second) => Number(Boolean(second.fixedPosition)) - Number(Boolean(first.fixedPosition))
+    || Number(Boolean(first.deployer)) - Number(Boolean(second.deployer))
     || second.radius - first.radius || addressKey(first.address).localeCompare(addressKey(second.address)));
   for (const row of exteriorRows) {
     const recipientPosition = row.deployer ? dockPositions.get(recipientAddress) : null;
@@ -861,7 +895,7 @@ export function addV3Space(view, data, cultLayout) {
         { center: translation, radius: shellRadius }, { center: cultLayout.center, radius: cultLayout.shellRadius }, obstacles);
       if (placement) break;
     }
-    const position = placement ? vector(placement) : dockPosition(row.radius, row.detached);
+    const position = row.fixedPosition || (placement ? vector(placement) : dockPosition(row.radius, row.detached));
     dockPositions.set(addressKey(row.address), position);
     dockedRows.push({ position, radius: row.radius, detached: Boolean(row.detached) });
   }
@@ -929,27 +963,36 @@ export function addV3Space(view, data, cultLayout) {
     const selection = {
       space: "zkfol", kind: taxRecipient ? "tax-reference" : "role-reference",
       kicker: taxRecipient ? "TEAM WALLET · LP TAX RECIPIENT" : "TEAM WALLET", title: wallet.label,
-      address: wallet.address, valueUsd,
+      address: wallet.address, valueUsd: valueUsd + (taxRecipient ? Number(teamToken?.amount || 0) * (info.unitUsd || 0) : 0),
       description: taxRecipient
-        ? "This multisig receives the 4% tax from the zkFOL / WETH pool. Its tracked proceeds are shown here alongside any CULT it holds. That CULT remains part of the CULT supply total."
+        ? teamPair
+          ? "The violet half holds the Safe’s zkFOL. The amber half holds its other tracked assets, including tax proceeds and any CULT. The CULT balance remains in the CULT supply total."
+          : "This multisig receives the 4% tax from the zkFOL / WETH pool. Its tracked assets include any CULT held here, which remains part of the CULT supply total."
         : migrationRecipient
         ? "The migration recipient's remaining assets, outside both token supply spheres. Confirmed CULT-pool sale proceeds are connected to their source; current balances and cumulative external outflows remain separate."
         : excludesCultTestBalance(wallet.address, CONFIG.v3)
         ? "An external reference to this tracked wallet. Its CULT test balance is excluded from the map and valuation."
         : "An external reference to this tracked wallet. CULT held here remains counted only inside the CULT sphere.",
       metrics: [["Wallet roles", wallet.roles.join(" · ")],
+        ...(taxRecipient && teamToken ? [["zkFOL", { amount: teamToken.amount, symbol: "zkFOL" }]] : []),
         ...(excludesCultTestBalance(wallet.address, CONFIG.v3) ? [["CULT test balance", "Excluded"]] : []),
         ...assets.map((asset) => [asset.symbol, { amount: asset.amount, symbol: asset.symbol }]),
         ...(taxCult?.cult > 0 ? [["CULT", { amount: taxCult.cult, symbol: "CULT" }]] : []),
         ...(taxCult?.dcultClaim > 0 ? [["dCULT-backed CULT", { amount: taxCult.dcultClaim, symbol: "CULT" }]] : []),
         ...(!assets.length && !taxCult ? [["Current tracked assets", wallet.assetsComplete ? "No positive balance" : "Unavailable"]] : []),
-        ["Accounting", taxRecipient ? "External · excluded from zkFOL value" : "Reference · no added token supply"],
+        ["Accounting", taxRecipient ? "zkFOL and CULT each counted in their own supply" : "Reference · no added token supply"],
         ...(valueUsd <= 0 ? [["Display", "Role marker · not value-scaled"]] : []),
         ...(!wallet.assetsComplete ? [["Balances", "Partially available"]] : []),
         ...(wallet.roles.includes("Outflow tracking") ? [["Historical outflow", "Analysis pending"]] : [])]
     };
     const referenceMesh = addSphere(view, group, position, radius, taxRecipient || migrationRecipient ? OUTFLOW : VIOLET, selection, groups);
     referenceMesh.userData.primaryWalletReference = taxRecipient || monetaryRecipient(wallet);
+    if (taxRecipient && teamZkfol?.mesh) {
+      const pair = [teamZkfol, { position, radius, color: OUTFLOW }];
+      teamZkfol.mesh.userData.selection = selection;
+      teamZkfol.mesh.userData.selectionGroupVisuals = pair;
+      referenceMesh.userData.selectionGroupVisuals = pair;
+    }
     const partner=referenceRows.find(row=>row.wallet===wallet)?.partner;
     if(partner&&Math.abs(position.distanceTo(partner.position)-radius-partner.radius)<1e-6){
       const pair=[partner,{position,radius,color:OUTFLOW}];
@@ -976,9 +1019,10 @@ export function addV3Space(view, data, cultLayout) {
             sourceEnvelope: envelopes[1], envelopes, obstacles: routingObstacles,
             groups, selections: [selection], kind: "lp-tax",
             connectedSelections: [tokenSource.mesh?.userData.selection, selection],
-            connectedVisuals: [tokenSource, ...(poolExterior ? [poolExterior] : []), { position, radius }],
+            connectedVisuals: [tokenSource, ...(poolExterior ? [poolExterior] : []),
+              ...(teamZkfol ? [teamZkfol] : []), { position, radius }],
             route: { kicker: "LP TAX CONNECTION", title: "zkFOL pool → Team tax recipient",
-              description: "Source connection for the 4% LP tax. The recipient's current assets remain outside the zkFOL total; this connection does not assert cumulative tax revenue.",
+              description: "This line identifies the source of the 4% LP tax. The amber half shows the Safe’s balances other than zkFOL.",
               metrics: [["Source", "zkFOL / WETH pool"], ["Pool address", CONFIG.v3.pool],
                 ["Recipient", wallet.address], ["Tax", "4%"]],
               explorerUrl: `${CONFIG.network.explorer}${wallet.address}` }
@@ -1181,7 +1225,11 @@ function addMigrationOutflow(view,data,{group,center,shellRadius,cultLayout,enve
     [{position:cultLayout.center,radius:cultLayout.shellRadius+detachedPairGap(shellRadius)},
       ...obstacles.map(obstacle=>({...obstacle,radius:obstacle.radius+detachedPairGap(shellRadius)})),...laneObstacles],preferred);
   const groups=["outflow"],metrics=[
-    ...flow.totals.map(asset=>[asset.symbol,{amount:asset.amount,symbol:asset.symbol}]),
+    ...flow.totals.map(asset=>[`Net ${asset.symbol}`,{amount:asset.amount,symbol:asset.symbol}]),
+    ...(flow.returnTotals?.length ? [
+      ...(flow.grossTotals || []).map(asset=>[`Gross ${asset.symbol}`,{amount:asset.amount,symbol:asset.symbol}]),
+      ...flow.returnTotals.map(asset=>[`Returned ${asset.symbol}`,{amount:asset.amount,symbol:asset.symbol}])
+    ] : []),
     ["History",!flow.available?"Unavailable":flow.retainedHistory?"Previous history retained":flow.complete?"Complete indexed history":"Partial history"],
     ["Scope","Realised ETH / WETH / stablecoin proceeds"],
     ["Internal transfers","Excluded"],
@@ -1194,10 +1242,10 @@ function addMigrationOutflow(view,data,{group,center,shellRadius,cultLayout,enve
     ["Recipients",flow.recipients.length],
     ["Through block",flow.blockTag||"Unavailable"]
   ];
-  const selection={space:"zkfol",kind:"outflow-aggregate",kicker:"CUMULATIVE EXTERNAL OUTFLOW",title:"Migration / team outflow",
-    description:"Historical payments from migration-derived proceeds to addresses outside the known migration/team wallets. Forwarding after the first exit never adds volume. This history reference is excluded from both supply spheres; unknown recipient ownership is not inferred.",
+  const selection={space:"zkfol",kind:"outflow-aggregate",kicker:"NET EXTERNAL OUTFLOW",title:"Migration / team outflow",
+    description:"Historical migration-derived exits less matched returns from the same exchange wallet. Each exchange deduction is capped at the prior outstanding exit of that asset. Exchange account ownership is unverified.",
     ...(flow.available?{valueUsd:flow.valueUsd}:{}),metrics,
-    flowTransactions:flow.transactions,flowReview:flow.review||[],flowWarnings:flow.warnings||[],
+    flowTransactions:flow.transactions,flowReturns:flow.returns,flowReview:flow.review||[],flowWarnings:flow.warnings||[],
     flowRecipients:flow.recipients,explorerUrl:`${CONFIG.network.explorer}${CONFIG.v3.migration}`};
   const aggregateGroups=[...groups,"team"];
   const mesh=addSphere(view,group,position,radius,color,selection,aggregateGroups,32);
@@ -1220,11 +1268,13 @@ function addMigrationOutflow(view,data,{group,center,shellRadius,cultLayout,enve
     const target=position.clone().addScaledVector(outward,axial*clusterRadius)
       .addScaledVector(across,Math.cos(angle)*radial*clusterRadius)
       .addScaledVector(up,Math.sin(angle)*radial*clusterRadius);
+    const exchange=addressKey(recipient.address)===CONFIG.v3.flowTarget;
     const targetSelection={space:"zkfol",kind:"flow-recipient",kicker:"OUTFLOW · FIRST EXTERNAL RECIPIENT",
-      title:short(recipient.address),address:recipient.address,valueUsd:recipient.valueUsd,
-      description:"Cumulative migration-derived payments received at the first exit from the known migration/team wallets. This marker is inside the combined outflow bubble; value is represented only by the outer bubble. Recipient ownership is not established by the transfer alone.",
-      metrics:[...recipient.totals.map(asset=>[asset.symbol,{amount:asset.amount,symbol:asset.symbol}]),
-        ["Team relationship","Not verified"]],flowTransactions:recipient.transactions};
+      title:exchange?"Bitget hot wallet":short(recipient.address),address:recipient.address,valueUsd:recipient.valueUsd,
+      description:"Migration-derived payments received at the first exit from the known migration/team wallets. The displayed value deducts matched exchange returns. This address is represented within the outer aggregate.",
+      metrics:[...recipient.totals.map(asset=>[`Net ${asset.symbol}`,{amount:asset.amount,symbol:asset.symbol}]),
+        ...(recipient.returnTotals || []).map(asset=>[`Returned ${asset.symbol}`,{amount:asset.amount,symbol:asset.symbol}]),
+        ["Team relationship","Not verified"]],flowTransactions:recipient.transactions,flowReturns:recipient.returns};
     const marker=addSphere(view,group,target,markerRadius,0xf3c98a,targetSelection,groups,20);
     marker.material.opacity=.78;marker.material.transparent=true;marker.material.depthWrite=false;
     marker.material.emissiveIntensity=.28;marker.renderOrder=2;
@@ -1237,7 +1287,7 @@ function addMigrationOutflow(view,data,{group,center,shellRadius,cultLayout,enve
   const clusterEnvelope={center:position,radius,name:"Outflow cluster"};
   const flowEnvelopes=[...envelopes,clusterEnvelope];
   const connectionObstacles=[...routingObstacles,aggregateObstacle,...targets.map(marker=>({position:marker.position,radius:marker.scale.x,clusterMarker:true}))];
-  const unitValues=new Map(flow.totals.map(asset=>[asset.id,asset.amount>0?asset.valueUsd/asset.amount:0]));
+  const unitValues=new Map((flow.grossTotals||flow.totals).map(asset=>[asset.id,asset.amount>0?asset.valueUsd/asset.amount:0]));
   const sourceValues=new Map();
   for(const transaction of flow.transactions){
     const address=addressKey(transaction.from);
@@ -1287,6 +1337,45 @@ function addMigrationOutflow(view,data,{group,center,shellRadius,cultLayout,enve
   const clusterCentre={position,radius:0};
   const routeObstacles=(sourceHit,targetHit,grouped=false)=>sourceHit.object.userData.flowRecipientContainer||targetHit?.object.userData.flowRecipientContainer
     ?connectionObstacles.filter(obstacle=>obstacle!==aggregateObstacle&&(!grouped||!obstacle.clusterMarker)):connectionObstacles;
+  const returnRoutes = new Map();
+  for (const transfer of flow.returns || []) {
+    const id = `${addressKey(transfer.from)}:${addressKey(transfer.to)}`;
+    if (!returnRoutes.has(id)) returnRoutes.set(id, []);
+    returnRoutes.get(id).push(transfer);
+  }
+  for (const transfers of returnRoutes.values()) {
+    const source = targetMarkers.get(addressKey(transfers[0].from));
+    const targetHit = walletHit(transfers[0].to);
+    if (!source || !targetHit) continue;
+    const sourceSelection = source.userData.selection;
+    const targetSelection = view.selectionForHit(targetHit);
+    const target = cultVisualForHit(targetHit);
+    const deducted = new Map();
+    for (const transfer of transfers) {
+      if (!deducted.has(transfer.asset)) deducted.set(transfer.asset, { ...transfer, raw: 0n, received: 0n });
+      const total = deducted.get(transfer.asset);
+      total.raw += BigInt(transfer.raw);
+      total.received += BigInt(transfer.grossRaw || transfer.raw);
+    }
+    const amounts = [...deducted.values()];
+    const valueUsd = amounts.reduce((sum, row) => sum + Number(row.raw) / 10**row.decimals * (unitValues.get(row.asset) || 0), 0);
+    targetSelection.flowReturns = [...(targetSelection.flowReturns || []), ...transfers];
+    extent = Math.max(extent, addFlowConnection(group, {
+      view, boundsCenter: center, sourceSphere: aggregateObstacle, targetSphere: target, sourceEnvelope: clusterEnvelope,
+      envelopes: flowEnvelopes, obstacles: routeObstacles({ object: source }, targetHit, true), groups: ["outflow", "team"],
+      selections: [selection], kind: "exchange-return", color: 0x9bdce6, valueUsd, maximumValueUsd,
+      connectedSelections: [sourceSelection, targetSelection],
+      connectedVisuals: [{ position: source.position, radius: source.scale.x },
+        ...(targetHit.object.userData.selectionGroupVisuals || [target])],
+      route: { kicker: "EXCHANGE RETURN", title: `${sourceSelection.title} → ${targetSelection.title}`,
+        description: "The same exchange address received earlier migration outflows. The deduction is limited to the outstanding amount of the same asset. The exchange’s internal account transfers are unverified.",
+        valueUsd, metrics: [["Source wallet", sourceSelection.address], ["Recipient wallet", targetSelection.address],
+          ...amounts.flatMap((row) => [
+            [`Received ${row.symbol}`, { amount: Number(row.received) / 10**row.decimals, symbol: row.symbol }],
+            [`Outflow deduction · ${row.symbol}`, { amount: Number(row.raw) / 10**row.decimals, symbol: row.symbol }]
+          ])], flowReturns: transfers }
+    }));
+  }
   const paymentRoutes=new Map();
   for(const payment of flow.transactions){
     const id=`${addressKey(payment.from)}:${addressKey(payment.to)}`;

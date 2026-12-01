@@ -1,8 +1,8 @@
 import { CONFIG } from "./config.js?v=20261129-space-provenance";
-import { fallbackUniverseData, loadUniverseData, reloadMigrationOutflow } from "./data-service.js?v=20261129-space-provenance";
-import { UniverseScene } from "./scene.js?v=20261201-deployer-preview";
-import { zkfolOverview } from "./v3-scene.js?v=20261201-deployer-preview";
-import { retainOutflowHistory } from "./migration-flow.js?v=20261129-space-provenance";
+import { fallbackUniverseData, loadUniverseData, reloadMigrationOutflow } from "./data-service.js?v=20261201-team-exchange-returns";
+import { UniverseScene } from "./scene.js?v=20261201-team-exchange-returns";
+import { zkfolOverview } from "./v3-scene.js?v=20261201-team-exchange-returns";
+import { retainOutflowHistory } from "./migration-flow.js?v=20261201-team-exchange-returns";
 
 const dom = {
   status: document.getElementById("data-status"),
@@ -219,7 +219,7 @@ function renderPanel(selection, target) {
     row.append(term, detail);
     return row;
   }));
-  const addRecords=(label,records,recipient=false)=>{
+  const addRecords=(label,records,recipient=false,amountKey="raw")=>{
     if(!records?.length)return;
     const details=document.createElement("details");details.className="flow-records";
     const summary=document.createElement("summary");summary.textContent=`${label} (${records.length})`;details.append(summary);
@@ -227,13 +227,14 @@ function renderPanel(selection, target) {
       const link=document.createElement("a");link.target="_blank";link.rel="noopener noreferrer";
       link.href=recipient?`${CONFIG.network.explorer}${record.address}`:`https://etherscan.io/tx/${record.hash}`;
       link.textContent=recipient?`${record.address.slice(0,6)}…${record.address.slice(-4)} · ${quoteValue(record.valueUsd)}`
-        :`${compactNumber(Number(record.raw)/10**record.decimals,6)} ${record.symbol} → ${record.to.slice(0,6)}…${record.to.slice(-4)}`;
+        :`${compactNumber(Number(record[amountKey]??record.raw)/10**record.decimals,6)} ${record.symbol} → ${record.to.slice(0,6)}…${record.to.slice(-4)}`;
       details.append(link);
     }
     target.detailMetrics.append(details);
   };
   addRecords("Recipients",selection.flowRecipients,true);
   addRecords("Transactions",selection.flowTransactions);
+  addRecords("Exchange returns",selection.flowReturns,false,"grossRaw");
   addRecords("Awaiting classification",selection.flowReview);
   if(selection.flowWarnings?.length){
     const details=document.createElement("details");details.className="flow-records";
@@ -358,7 +359,7 @@ function updateStatus(data) {
   if (portfolioButton) portfolioButton.title = portfolioSummary || "Portfolio data unavailable";
   const flow=data.outflow;
   const outflowSummary=flow?.totals?.length
-    ? `Outflow: ${flow.totals.map(asset=>`${compactNumber(asset.amount,4)} ${asset.symbol}`).join(" · ")}${flow.complete?"":" · partial history"}`
+    ? `Net outflow: ${flow.totals.map(asset=>`${compactNumber(asset.amount,4)} ${asset.symbol}`).join(" · ")}${flow.complete?"":" · partial history"}`
     : "Outflow history unavailable — select Outflow for details";
   const outflowButton=dom.groupButtons.find(button=>button.dataset.focusGroup==="outflow");
   if(outflowButton)outflowButton.title=outflowSummary;

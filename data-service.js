@@ -16,7 +16,7 @@ import {
   UNICRYPT_WALLETS
 } from "./unicrypt-wallets.js?v=20261129-space-provenance";
 import { createJsonClient } from "./request-client.js?v=20261129-space-provenance";
-import { loadMigrationOutflow } from "./migration-flow-service.js?v=20261129-space-provenance";
+import { loadMigrationOutflow } from "./migration-flow-service.js?v=20261201-team-exchange-returns";
 
 const { ethers } = window;
 const UNICRYPT_SET = new Set(UNICRYPT_WALLETS.map((address) => address.toLowerCase()));

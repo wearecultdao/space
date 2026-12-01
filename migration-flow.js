@@ -41,6 +41,7 @@ export function normalizeFlowHistory(histories, config, receipts = new Map()) {
         tx.index=Number(row.transactionIndex||0);
       }
       if(String(row.isError||"0")==="1"||String(row.txreceipt_status||"1")==="0")continue;
+      if(history.kind==="internal"&&["delegatecall","callcode","staticcall"].includes(key(row.callType||row.type)))continue;
       const asset=history.kind==="tokens"?key(row.contractAddress):"eth";
       if(!assets.has(asset)||integer(row.value)<=0n)continue;
       const from=key(row.from),to=key(row.to);
@@ -108,6 +109,7 @@ export function normalizeFlowHistory(histories, config, receipts = new Map()) {
 export function computeMigrationOutflow(transactions, config, market, {complete=true,warnings=[],blockTag=null}={}) {
   const assets=flowAssets(config),tracked=new Set(config.v3.wallets.map(wallet=>key(wallet.address)));
   const source=key(config.v3.migration),excludedCult=new Set(config.v3.wallets.filter(wallet=>wallet.excludeCultTestBalance).map(wallet=>key(wallet.address)));
+  const exchange=key(config.v3.flowTarget),exchangeOutstanding=new Map(),returns=[];
   const cult=key(config.tokens.cult.address),inventory=new Map(),liquidityCustody=new Map(),payments=[],retained=[],review=[],internalTransfers=[],poolRealizations=[];
   let gasRaw=0n,firstWithdrawalBlock=null;
   const state=id=>{if(!inventory.has(id))inventory.set(id,{total:0n,tagged:0n});return inventory.get(id);};
@@ -173,6 +175,20 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
           custody.total-=returned;custody.tagged-=tagged;
         }
       }
+      // Match only later payments from the configured exchange wallet, in the
+      // same asset and up to previously attributed, still-outstanding exits.
+      // This nets observed wallet flows without inferring CEX customer identity.
+      if(!conversion&&row.from===exchange&&assets.get(row.asset).monetary){
+        const outstanding=exchangeOutstanding.get(row.asset)||0n;
+        const matched=minimum(row.raw,outstanding);
+        if(matched>0n){
+          exchangeOutstanding.set(row.asset,outstanding-matched);
+          tagged+=matched;
+          const asset=assets.get(row.asset);
+          returns.push({hash:tx.hash,block:tx.block,index:tx.index||0,timestamp:tx.timestamp,from:row.from,to:row.to,
+            asset:row.asset,symbol:asset.symbol,decimals:asset.decimals,raw:String(matched),grossRaw:String(row.raw)});
+        }
+      }
       credit(row.asset,row.raw,tagged);
       const realised=minimum(tagged,row.raw*poolFraction/10n**18n);
       if(realised>0n&&assets.get(row.asset).monetary){
@@ -202,6 +218,7 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
       const directNative=!tx.unknownAssetReturn&&(row.asset!=="eth"||tx.normal?.input==="0x"||tx.receiptChecked);
       if(!directNative){review.push(record);continue;}
       payments.push(record);
+      if(row.to===exchange)exchangeOutstanding.set(row.asset,(exchangeOutstanding.get(row.asset)||0n)+row.tagged);
     }
     const normal=tx.normal;
     if(normal&&tracked.has(key(normal.from))&&key(normal.from)!==source){
@@ -218,13 +235,18 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
     return [...totals.values()].map(row=>{const amount=Number(row.raw)/10**row.decimals,price=Number(market[row.priceKey]||0);
       return {...row,raw:String(row.raw),amount,valueUsd:amount*price,priced:price>0};});
   };
-  const totals=groupRecords(payments),recipients=new Map();
+  const netRecords=(outbound,inbound)=>[...outbound,...inbound.map(row=>({...row,raw:String(-integer(row.raw))}))];
+  const grossTotals=groupRecords(payments),returnTotals=groupRecords(returns);
+  const totals=groupRecords(netRecords(payments,returns)),recipients=new Map();
   for(const payment of payments){
     if(!recipients.has(payment.to))recipients.set(payment.to,[]);
     recipients.get(payment.to).push(payment);
   }
-  const recipientRows=[...recipients].map(([address,records])=>{const totals=groupRecords(records);
-    return {address,totals,valueUsd:totals.reduce((sum,row)=>sum+row.valueUsd,0),transactions:records};
+  const recipientRows=[...recipients].map(([address,records])=>{
+    const returned=returns.filter(row=>row.from===address);
+    const totals=groupRecords(netRecords(records,returned));
+    return {address,totals,grossTotals:groupRecords(records),returnTotals:groupRecords(returned),returns:returned,
+      valueUsd:totals.reduce((sum,row)=>sum+row.valueUsd,0),transactions:records};
   }).sort((a,b)=>b.valueUsd-a.valueUsd||a.address.localeCompare(b.address));
   // Keep observed internal steps separate from the external-payment ledger.
   // Walk backwards in time from the paying wallets; no internal amount is
@@ -243,10 +265,10 @@ export function computeMigrationOutflow(transactions, config, market, {complete=
     provenance.push(row);if(latest>(needed.get(row.from)??-1n))needed.set(row.from,latest);
   }
   provenance.reverse();
-  return {available:true,complete,blockTag,firstWithdrawalBlock,totals,recipients:recipientRows,transactions:payments,
+  return {available:true,complete,blockTag,firstWithdrawalBlock,totals,grossTotals,returnTotals,returns,recipients:recipientRows,transactions:payments,
     valueUsd:totals.reduce((sum,row)=>sum+row.valueUsd,0),valuationComplete:totals.every(row=>row.priced),
     retainedLiquidity:groupRecords(retained),liquidityDeposits:retained,poolRealizations,review,internalTransfers:provenance,gasRaw:String(gasRaw),warnings,
-    attribution:"Migration proceeds; unrelated funds spent first",valuation:"Cumulative token amounts at current prices"};
+    attribution:"Migration proceeds with matched exchange returns deducted",valuation:"Net historical token amounts at current prices"};
 }
 
 // A failed refresh must not erase already loaded historical payments. This is
@@ -257,9 +279,11 @@ export function retainOutflowHistory(previous,next,market){
   const reprice=rows=>(rows||[]).map(row=>{const price=Number(market[row.priceKey]||0);
     return{...row,priced:price>0,valueUsd:row.amount*price};});
   const totals=reprice(previous.totals);
-  return{...previous,complete:false,retainedHistory:true,totals,
+  return{...previous,complete:false,retainedHistory:true,totals,grossTotals:reprice(previous.grossTotals||previous.totals),
+    returnTotals:reprice(previous.returnTotals),
     valueUsd:totals.reduce((sum,row)=>sum+row.valueUsd,0),valuationComplete:totals.every(row=>row.priced),
     recipients:previous.recipients.map(recipient=>{const totals=reprice(recipient.totals);
-      return{...recipient,totals,valueUsd:totals.reduce((sum,row)=>sum+row.valueUsd,0)};}),
+      return{...recipient,totals,grossTotals:reprice(recipient.grossTotals||recipient.totals),
+        returnTotals:reprice(recipient.returnTotals),valueUsd:totals.reduce((sum,row)=>sum+row.valueUsd,0)};}),
     warnings:["History refresh incomplete; retaining previously loaded payments at current prices.",...(next?.warnings||[])]};
 }
