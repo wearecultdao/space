@@ -274,7 +274,7 @@ function cultVisualForHit(hit) {
 }
 
 function separateSupplyShells(native, center, radius, cultLayout, pool, poolWethRadius) {
-  const gap = Math.max(0.8, Math.min(radius, cultLayout.shellRadius) * 0.22);
+  const gap = Math.max(1.6, Math.min(radius, cultLayout.shellRadius) * 0.44);
   const target = cultLayout.center.clone().add(new THREE.Vector3(cultLayout.shellRadius + radius + gap, 0, 0));
   const offset = target.clone().sub(center);
   const cultShell = { position: cultLayout.center, radius: cultLayout.shellRadius };

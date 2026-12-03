@@ -1,7 +1,7 @@
 import { CONFIG } from "./config.js?v=20261129-space-provenance";
 import { fallbackUniverseData, loadUniverseData, reloadMigrationOutflow } from "./data-service.js?v=20261201-team-exchange-returns";
-import { UniverseScene } from "./scene.js?v=20261203-separate-wallet-supplies";
-import { zkfolOverview } from "./v3-scene.js?v=20261203-separate-wallet-supplies";
+import { UniverseScene } from "./scene.js?v=20261203-wider-supply-gap";
+import { zkfolOverview } from "./v3-scene.js?v=20261203-wider-supply-gap";
 import { retainOutflowHistory } from "./migration-flow.js?v=20261201-team-exchange-returns";
 
 const dom = {

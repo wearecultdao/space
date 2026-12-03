@@ -3,7 +3,7 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { CONFIG } from "./config.js?v=20261129-space-provenance";
 import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261129-space-provenance";
 import { packSpheres } from "./supply-packing.js?v=20261129-space-provenance";
-import { addV3Space } from "./v3-scene.js?v=20261203-separate-wallet-supplies";
+import { addV3Space } from "./v3-scene.js?v=20261203-wider-supply-gap";
 import { dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection, isMigrationCultAnchor } from "./v3-model.js?v=20261201-separate-supplies";
 
 const COLORS = Object.freeze({
