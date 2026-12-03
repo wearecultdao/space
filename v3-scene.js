@@ -2,8 +2,8 @@ import * as THREE from "three";
 import { CONFIG } from "./config.js?v=20261129-space-provenance";
 import { packZkfolWallets } from "./v3-packing.js?v=20261129-space-provenance";
 import { planFlowCircle, flowCirclePoint, flowCircleTangent, visibleFlowRanges } from "./flow-routing.js?v=20261129-space-provenance";
-import { validateSpherePacking, createSphereCollisionQuery } from "./supply-packing.js?v=20261129-space-provenance";
-import { addressKey, buildZkfolSupply, bridgePlacement, approachSharedHolder, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, zkfolEnvelopeItems, placeSharedOnBoundary, selectMigrationBridge, dockReferenceToHolder, isMigrationCultAnchor } from "./v3-model.js?v=20261201-separate-supplies";
+import { createSphereCollisionQuery } from "./supply-packing.js?v=20261129-space-provenance";
+import { addressKey, buildZkfolSupply, fitNativeEnvelope, dockOutsideCommunity, walletDefinition, excludesCultTestBalance, poolReservePlacement, dockReferenceToHolder, isMigrationCultAnchor } from "./v3-model.js?v=20261201-separate-supplies";
 
 const VIOLET = 0xa28aff;
 const ASH = 0xa7adb0;
@@ -273,87 +273,36 @@ function cultVisualForHit(hit) {
       color: hit.object.userData.selectionColor };
 }
 
-function moveCultHolder(row, hit, position) {
-  row.position={x:position.x,y:position.y,z:position.z};
-  if(Number.isInteger(hit.instanceId)){
-    hit.object.userData.instanceVisuals[hit.instanceId].position.copy(position);
-    const matrix=new THREE.Matrix4().compose(vector(position),new THREE.Quaternion(),new THREE.Vector3().setScalar(row.radius));
-    hit.object.setMatrixAt(hit.instanceId,matrix);
-    hit.object.instanceMatrix.needsUpdate=true;
-    hit.object.computeBoundingSphere();
-  }else hit.object.position.copy(position);
-}
+function separateSupplyShells(native, center, radius, cultLayout, pool, poolWethRadius) {
+  const gap = Math.max(0.8, Math.min(radius, cultLayout.shellRadius) * 0.22);
+  const target = cultLayout.center.clone().add(new THREE.Vector3(cultLayout.shellRadius + radius + gap, 0, 0));
+  const offset = target.clone().sub(center);
+  const cultShell = { position: cultLayout.center, radius: cultLayout.shellRadius };
+  const cultReserve = cultLayout.poolExterior;
+  const clearancePairs = [[{ position: target, radius }, cultReserve, 0.1]];
 
-// Once migration no longer anchors the supplies, fit each shell independently.
-// Only the space needed to seat common holders may bring the shells together.
-function placeSeparateSupplies({ native, center, radius, cultLayout, cultRows, shared, poolWethRadius }) {
-  const cult = { center: cultLayout.center, radius: cultLayout.shellRadius };
-  const direction = center.clone().sub(cult.center).normalize();
-  if (direction.lengthSq() === 0) direction.set(1, 0, 0);
-  const pool = native.find((row) => row.role === "pool");
-  const identity = new THREE.Quaternion();
-  const centerAt = (overlap) => cult.center.clone().addScaledVector(direction, cult.radius + radius - overlap);
-  const trialAt = (target, rotation) => native.map((row) => ({ ...row,
-    position: row.position.clone().sub(center).applyQuaternion(rotation).add(target) }));
-  const reserveAt = (trial, target) => pool && poolWethRadius > 0 ? poolReservePlacement({
-    center: target, token: trial.find((row) => row.id === pool.id),
-    reserveRadius: poolWethRadius, otherReserve: cultLayout.poolExterior
-  }) : null;
-
-  if (shared.length) {
-    const sharedIds = new Set(shared.map((row) => row.id));
-    const cultCollides = createSphereCollisionQuery(cultRows.filter((row) => !sharedIds.has(row.id)), 1e-7);
-    const allCultCollides = createSphereCollisionQuery(cultRows, 1e-7);
-    const rotations = [identity];
-    for (let index = 0; index < 20; index += 1) {
-      const y = 1 - 2 * (index + 0.5) / 20;
-      const radial = Math.sqrt(1 - y * y);
-      const axis = new THREE.Vector3(Math.cos(index * 2.399963229728653) * radial, y,
-        Math.sin(index * 2.399963229728653) * radial);
-      rotations.push(new THREE.Quaternion().setFromUnitVectors(direction, axis));
-    }
-    const maximumOverlap = Math.min(cult.radius, radius) * 0.6;
-    const minimumOverlap = Math.min(maximumOverlap, Math.max(...shared.map((row) => row.radius)) * 2 + 0.04);
-    let partial = null;
-    for (let step = 0; step <= 4; step += 1) {
-      const overlap = minimumOverlap + (maximumOverlap - minimumOverlap) * step / 4;
-      const target = centerAt(overlap);
-      for (const rotation of rotations) {
-        const trial = trialAt(target, rotation);
-        if (trial.some((row) => cultCollides(row.position, row.radius)) || reserveAt(trial, target)?.clear === false) continue;
-        const nativeCollides = createSphereCollisionQuery(trial, 1e-7);
-        const zkfol = { center: target, radius };
-        const plan = placeSharedOnBoundary(shared, {
-          cult, zkfol, isClear: (p, r) => !cultCollides(p, r) && !nativeCollides(p, r), samples: 128
-        });
-        if (plan) return { center: target, trial, shared: plan };
-        if (trial.some((row) => allCultCollides(row.position, row.radius))) continue;
-        const subset = placeSharedOnBoundary(shared, { cult, zkfol, samples: 128, allowPartial: true,
-          isClear: (p, r) => !allCultCollides(p, r) && !nativeCollides(p, r) });
-        if (subset.length > (partial?.shared.length || 0)) partial = { center: target, trial, shared: subset };
-      }
-      if (maximumOverlap === minimumOverlap) break;
-    }
-    if (partial) {
-      const nativeCollides = createSphereCollisionQuery(partial.trial, 1e-7);
-      const plan = placeSharedOnBoundary(shared, {
-        cult, zkfol: { center: partial.center, radius },
-        isClear: (p, r) => !cultCollides(p, r) && !nativeCollides(p, r)
-      });
-      return plan ? { ...partial, shared: plan } : partial;
-    }
+  if (pool && poolWethRadius > 0) {
+    const reserve = poolReservePlacement({ center: target,
+      token: { ...pool, position: pool.position.clone().add(offset) },
+      reserveRadius: poolWethRadius, otherReserve: cultReserve });
+    const exterior = { position: vector(reserve.position), radius: reserve.radius };
+    clearancePairs.push([exterior, cultShell, 0.1], [exterior, cultReserve, reserve.minimumGap]);
   }
 
-  // Keep every original holder position if the joint boundary has no clear slots.
-  const target = centerAt(-0.8);
-  const trial = trialAt(target, identity);
-  const reserve = reserveAt(trial, target);
-  if (!reserve || reserve.clear) return { center: target, trial, shared: [] };
-  const otherReserve = cultLayout.poolExterior;
-  const axialGap = vector(reserve.position).sub(vector(otherReserve.position)).dot(direction);
-  const minimumGap = poolWethRadius + otherReserve.radius + reserve.minimumGap;
-  const safeTarget = target.addScaledVector(direction, minimumGap - axialGap + 1e-6);
-  return { center: safeTarget, trial: trialAt(safeTarget, identity), shared: [] };
+  let extra = 0;
+  for (const [moving, obstacle, clearance] of clearancePairs) {
+    if (!obstacle) continue;
+    const delta = moving.position.clone().sub(vector(obstacle.position));
+    const reach = moving.radius + obstacle.radius + clearance;
+    const transverse = delta.y * delta.y + delta.z * delta.z;
+    if (transverse < reach * reach) {
+      extra = Math.max(extra, Math.sqrt(reach * reach - transverse) - delta.x + 1e-6);
+    }
+  }
+  offset.x += extra;
+  native.forEach((row) => row.position.add(offset));
+  target.x += extra;
+  return target;
 }
 
 function placeTeamPair({ token, outerRadius, center, radius, native, cultLayout, cultRows, poolExterior }) {
@@ -415,7 +364,6 @@ export function addV3Space(view, data, cultLayout) {
   if (!(model.total > 0)) return null;
   const cultByAddress = new Map([...(data.specials || []), ...(data.wallets || [])]
     .map((row) => [addressKey(row.address), row]));
-  const zkByAddress = new Map(model.atoms.filter((row) => row.address).map((row) => [addressKey(row.address), row]));
   const recipientAddress = CONFIG.v3.wallets.find((wallet) => wallet.migrationRecipient)?.address;
   const cultLinks = [CONFIG.v3.migration, recipientAddress].map((address) => (
     view.supplyPacking.items.find((row) => addressKey(row.address) === address)
@@ -424,17 +372,8 @@ export function addV3Space(view, data, cultLayout) {
     const key = addressKey(address);
     const cult = cultByAddress.get(key);
     return { cult: excludesCultTestBalance(key, CONFIG.v3) ? 0 : Number(cult?.cult || 0),
-      dcult: Number(cult?.dcult || 0), zkfol: zkByAddress.get(key)?.amount || 0 };
+      dcult: Number(cult?.dcult || 0) };
   };
-  const sharedAddresses = new Set([...zkByAddress.keys()].filter((key) => {
-    const definition = walletDefinition(key, CONFIG.v3.wallets);
-    if (definition?.taxRecipient) return false;
-    if (definition?.migration || definition?.migrationRecipient) {
-      return cultLinks.some((row) => addressKey(row.address) === key);
-    }
-    const balances = balancesAt(key);
-    return balances.cult > 0 || balances.dcult > 0;
-  }));
   const group = new THREE.Group();
   group.name = "zkfol-space";
   view.supplyGroup.add(group);
@@ -452,110 +391,20 @@ export function addV3Space(view, data, cultLayout) {
   const migration = model.atoms.find((row) => row.role === "migration");
   const rows = model.atoms.map((atom) => {
     const recipient = Boolean(walletDefinition(atom.address, CONFIG.v3.wallets)?.migrationRecipient);
-    return { ...atom, dock: atom.dock && !sharedAddresses.has(addressKey(atom.address)),
+    return { ...atom,
       radius: radiusFor(atom.amount), category: atom.role === "burn" ? "burn" : "zkfol",
       surfacePriority: atom.role === "migration" ? 120 : atom.role === "pool" ? 110 : recipient ? 105 : atom.role === "burn" ? 100 : 0,
       requiredShellContact: atom.role === "migration" || atom.role === "pool" || Boolean(recipient),
       requiredContactIds: recipient && migration && migration.amount > atom.amount ? [migration.id] : [] };
   });
-  const singleShared = new Map();
-  for (const row of rows) {
-    if(row.role!=="holder"||!sharedAddresses.has(addressKey(row.address))
-      ||walletDefinition(row.address,CONFIG.v3.wallets)?.migrationRecipient)continue;
-    const cultRow=view.supplyPacking.items.find(item=>addressKey(item.address)===addressKey(row.address)&&item.sharedZkfol>0);
-    const hit=cultRow?cultHolderHit(view,row.address,cultRow.id):null;
-    if(hit&&cultRow)singleShared.set(addressKey(row.address),{row,hit,cultRow});
-  }
-  const internal = rows.filter((row) => !row.dock&&!singleShared.has(addressKey(row.address)));
+  const internal = rows.filter((row) => !row.dock);
   if (!internal.length) return null;
   const packing = packZkfolWallets(internal, { seed: `zkfol:${data.blockTag || "index"}` });
   const localCenter = vector(packing.center);
   let shellRadius = packing.radius;
-  const migrationRow = packing.items.find((row) => row.role === "migration");
-  const bridgeRows = selectMigrationBridge(view.supplyPacking.items, packing.items, CONFIG.v3);
-  const cultBridge = bridgeRows?.cult;
-  const bridgeRow = bridgeRows?.zkfol;
-  let rotation = new THREE.Quaternion();
-  let translation;
-  if (cultBridge && bridgeRow) {
-    const bridge = bridgePlacement({
-      cultCenter: cultLayout.center, cultAnchor: cultBridge.position,
-      zkCenter: packing.center, zkAnchor: bridgeRow.position,
-      cultRadius: cultBridge.radius, zkRadius: bridgeRow.radius
-    });
-    const outward = vector(bridge.direction);
-    const from = vector(bridgeRow.position).sub(localCenter).normalize();
-    if (from.lengthSq() > 0) rotation.setFromUnitVectors(from, outward.clone().negate());
-    const target = vector(cultBridge.position).addScaledVector(outward, cultBridge.radius + bridgeRow.radius);
-    translation = target.sub(vector(bridgeRow.position).sub(localCenter).applyQuaternion(rotation));
-  } else {
-    translation = cultLayout.center.clone().add(new THREE.Vector3(cultLayout.shellRadius + shellRadius + 0.8, 0, 0));
-  }
-  const transformed = (position) => vector(position).sub(localCenter).applyQuaternion(rotation).add(translation);
-  packing.items.forEach((row) => { row.position = transformed(row.position); });
-  // Keep the migration touching point fixed while choosing a compact native
-  // pose. CULT-side linked balances never enter the violet hull calculation.
-  if(bridgeRow&&cultBridge){
-    const pivot=bridgeRow.position.clone();
-    const forward=translation.clone().sub(pivot).normalize();
-    const source=packing.items.map(row=>({...row,position:row.position.clone()}));
-    const sourceCore=source.filter(row=>row.role!=="pool");
-    let best={radius:fitNativeEnvelope(sourceCore,translation,{fast:true}).radius,
-      quaternion:new THREE.Quaternion(),valid:validateSpherePacking([...view.supplyPacking.items,...sourceCore],{tolerance:1e-7}).valid};
-    for(let index=0;index<80;index++){
-      const y=1-2*(index+.5)/80;const radial=Math.sqrt(1-y*y);
-      const direction=new THREE.Vector3(Math.cos(index*2.399963229728653)*radial,y,Math.sin(index*2.399963229728653)*radial);
-      if(direction.dot(forward)<-.1)continue;
-      const quaternion=new THREE.Quaternion().setFromUnitVectors(forward,direction);
-      const trial=source.map(row=>({...row,position:row.position.clone().sub(pivot).applyQuaternion(quaternion).add(pivot)}));
-      const core=trial.filter(row=>row.role!=="pool");
-      const centre=translation.clone().sub(pivot).applyQuaternion(quaternion).add(pivot);
-      const radius=fitNativeEnvelope(core,centre,{fast:true}).radius;
-      if(best.valid&&radius>=best.radius-1e-7)continue;
-      if(!validateSpherePacking([...view.supplyPacking.items,...core],{tolerance:1e-7}).valid)continue;
-      best={radius,quaternion,valid:true};
-    }
-    packing.items.forEach(row=>row.position.sub(pivot).applyQuaternion(best.quaternion).add(pivot));
-    translation.sub(pivot).applyQuaternion(best.quaternion).add(pivot);
-    packing.stats.overlapPoseOptimized=true;
-  }
-  const positioningRows = bridgeRows ? [...packing.items, ...[...singleShared.values()].map(({ row }) => ({
-    ...row, position: bridgeRow.position, radius: bridgeRow.radius
-  }))] : packing.items;
-  for (const zkRow of positioningRows) {
-    if (zkRow.role !== "holder" || !sharedAddresses.has(addressKey(zkRow.address))) continue;
-    const single=singleShared.get(addressKey(zkRow.address));
-    const hit = single?.hit||cultHolderHit(view, zkRow.address);
-    const cultRow = single?.cultRow||view.supplyPacking.items.find((row) => addressKey(row.address) === addressKey(zkRow.address));
-    const recipient = walletDefinition(zkRow.address, CONFIG.v3.wallets)?.migrationRecipient;
-    if (!hit || !cultRow || (cultRow.requiredShellContact && !recipient)
-      || ["burn", "pool", "treasury", "unicrypt-claim"].includes(cultRow.role)) continue;
-    const position = vector(cultRow.requiredShellContact ? cultRow.position : approachSharedHolder(cultRow, view.supplyPacking.items, {
-      center: cultLayout.center, radius: cultLayout.shellRadius, target: zkRow,
-      obstacles: packing.items.filter((row) => row.role !== "reserve")
-    }));
-    cultRow.sharedApproachBefore = { ...cultRow.position };
-    moveCultHolder(cultRow,hit,position);
-    if (recipient) {
-      const directions = [translation.clone().sub(position).normalize(), position.clone().sub(cultLayout.center).normalize()];
-      for (let index = 0; index < 256; index += 1) {
-        const y = 1 - 2 * (index + 0.5) / 256;
-        const radial = Math.sqrt(1 - y * y);
-        directions.push(new THREE.Vector3(Math.cos(index * 2.399963229728653) * radial, y,
-          Math.sin(index * 2.399963229728653) * radial));
-      }
-      const obstacles = [...view.supplyPacking.items.filter((row) => row !== cultRow),
-        ...packing.items.filter((row) => row !== zkRow && row.role !== "reserve")];
-      const touching = directions.map((direction) => position.clone().addScaledVector(direction, cultRow.radius + zkRow.radius))
-        .find((candidate) => obstacles.every((row) => candidate.distanceTo(vector(row.position)) >= zkRow.radius + row.radius - 1e-7));
-      if (touching) {
-        zkRow.position.copy(touching);
-        zkRow.requiredShellContact = false;
-      }
-    }
-  }
-  // Fit native zkFOL and shared holders. The two CULT-side migration links
-  // remain visually linked, but do not enlarge the violet supply envelope.
+  let translation = cultLayout.center.clone().add(new THREE.Vector3(cultLayout.shellRadius + shellRadius + 0.8, 0, 0));
+  packing.items.forEach((row) => { row.position = vector(row.position).sub(localCenter).add(translation); });
+
   const pool = packing.items.find((row) => row.role === "pool");
   const poolWethRadius = info.pool?.wethAmount > 0
     ? valueScale && data.market.ethUsd > 0
@@ -563,104 +412,8 @@ export function addV3Space(view, data, cultLayout) {
       : radiusFor(info.pool.tokenAmount)
     : 0;
   const nativeCore = packing.items.filter((row) => row !== pool);
-  const mergedReferences=[...singleShared.values()].map(({cultRow})=>cultRow);
-  let boundaryEnclosure=null;
-  // Fit the native body first. Shared holders must find free boundary slots
-  // inside both communities, rather than dictate an oversized violet hull.
-  if (bridgeRows && mergedReferences.length) {
-    const fallback=fitNativeEnvelope([...nativeCore,...mergedReferences],translation);
-    const nativeEnvelope=fitNativeEnvelope(packing.items,translation);
-    const sharedIds=new Set(mergedReferences.map(row=>row.id));
-    const cultCollides=createSphereCollisionQuery(view.supplyPacking.items.filter(row=>!sharedIds.has(row.id)),1e-7);
-    const pivot = bridgeRow?.position.clone()||vector(nativeEnvelope.center);
-    const recipientZk = nativeCore.find(row => walletDefinition(row.address, CONFIG.v3.wallets)?.migrationRecipient);
-    const moving = packing.items.filter(row => row !== recipientZk);
-    const forward=vector(nativeEnvelope.center).sub(pivot);
-    if(forward.lengthSq()<1e-12)forward.set(1,0,0);
-    forward.normalize();
-    const rotations=[new THREE.Quaternion()];
-    const directionCount=Math.max(48,Math.min(512,Math.floor(200000/Math.max(1,nativeCore.length))));
-    for (let index = 0; index < directionCount; index += 1) {
-      const y = 1 - 2 * (index + .5) / directionCount;
-      const radial = Math.sqrt(1 - y * y);
-      const direction = new THREE.Vector3(Math.cos(index * 2.399963229728653) * radial, y,
-        Math.sin(index * 2.399963229728653) * radial);
-      const turn=new THREE.Quaternion().setFromUnitVectors(forward,direction);
-      // The roll also matters: it lets the large native holders pass around
-      // CULT-side obstacles while the migration contact stays fixed.
-      for(let roll=0;roll<8;roll++)rotations.push(new THREE.Quaternion()
-        .setFromAxisAngle(direction,roll*Math.PI/4).multiply(turn));
-    }
-    let best=null;
-    const search={tried:0,clear:0,intersecting:0};
-    const fallbackPoses=[];
-    const makeTrial=quaternion=>moving.map(row=>({...row,
-      position:row.position.clone().sub(pivot).applyQuaternion(quaternion).add(pivot)}));
-    const largestShared=Math.max(...mergedReferences.map(row=>row.radius));
-    const makePlan=(nativeTrial,enclosure)=>{
-      const nativeCollides=createSphereCollisionQuery(nativeTrial,1e-7);
-      return placeSharedOnBoundary(mergedReferences,{
-        cult:{center:cultLayout.center,radius:cultLayout.shellRadius},zkfol:enclosure,
-        isClear:(position,r)=>!cultCollides(position,r)&&!nativeCollides(position,r)
-      });
-    };
-    for(const quaternion of rotations){
-      search.tried+=1;
-      const trial=makeTrial(quaternion);
-      const nativeTrial=[...trial,...(recipientZk?[recipientZk]:[])];
-      const center=vector(nativeEnvelope.center).sub(pivot).applyQuaternion(quaternion).add(pivot);
-      const fitted=recipientZk?fitNativeEnvelope(nativeTrial,center):{center,radius:nativeEnvelope.radius};
-      const radius=Math.max(fitted.radius,largestShared);
-      if(radius>fallback.radius+1e-7)continue;
-      const between=vector(fitted.center).distanceTo(cultLayout.center);
-      if(between>cultLayout.shellRadius+fallback.radius-2*largestShared+1e-7)continue;
-      fallbackPoses.push({quaternion,enclosure:{center:fitted.center,radius},between});
-      if(between>cultLayout.shellRadius+radius-2*largestShared+1e-7)continue;
-      search.intersecting+=1;
-      if(nativeTrial.some(row=>cultCollides(row.position,row.radius)))continue;
-      if(recipientZk&&!validateSpherePacking(nativeTrial,{tolerance:1e-7}).valid)continue;
-      const trialPool=nativeTrial.find(row=>row.role==="pool");
-      if(trialPool&&poolWethRadius>0&&!poolReservePlacement({center:fitted.center,token:trialPool,
-        reserveRadius:poolWethRadius,otherReserve:cultLayout.poolExterior}).clear)continue;
-      search.clear+=1;
-      const enclosure={center:fitted.center,radius};
-      const plan=makePlan(nativeTrial,enclosure);
-      if(plan){best={trial,plan,enclosure};break;}
-    }
-    // If the native radius has no valid joint slots, contract the previously
-    // valid envelope toward it. Never enlarge beyond the existing layout.
-    if(!best)for(const pose of fallbackPoses.sort((a,b)=>a.between-b.between).slice(0,32)){
-      const trial=makeTrial(pose.quaternion);
-      const nativeTrial=[...trial,...(recipientZk?[recipientZk]:[])];
-      if(nativeTrial.some(row=>cultCollides(row.position,row.radius)))continue;
-      if(recipientZk&&!validateSpherePacking(nativeTrial,{tolerance:1e-7}).valid)continue;
-      let upper=best?.enclosure.radius??fallback.radius;
-      let lower=pose.enclosure.radius;
-      let plan=makePlan(nativeTrial,{center:pose.enclosure.center,radius:upper});
-      if(!plan)continue;
-      for(let iteration=0;iteration<12&&upper-lower>1e-5;iteration++){
-        const radius=(lower+upper)*.5;
-        const candidate=makePlan(nativeTrial,{center:pose.enclosure.center,radius});
-        if(candidate){upper=radius;plan=candidate;}else lower=radius;
-      }
-      best={trial,plan,enclosure:{center:pose.enclosure.center,radius:upper}};
-    }
-    if(best){
-      const nativePositions=new Map(best.trial.map(row=>[row.id,row.position]));
-      moving.forEach(row=>row.position.copy(nativePositions.get(row.id)));
-      const sharedPositions=new Map(best.plan.map(row=>[row.id,row.position]));
-      for(const {cultRow,hit}of singleShared.values())moveCultHolder(cultRow,hit,sharedPositions.get(cultRow.id));
-      boundaryEnclosure=best.enclosure;
-    }
-    packing.stats.overlapEnvelopeBeforeRefine=fallback.radius;
-    packing.stats.overlapEnvelopeAfterRefine=best?.enclosure.radius??fallback.radius;
-    packing.stats.sharedBoundaryCompactUsed=Boolean(best);
-    packing.stats.sharedBoundarySearch=search;
-    packing.stats.nativeCoreRadiusWithoutShared=nativeEnvelope.radius;
-  }
-  const envelopeCore = zkfolEnvelopeItems(nativeCore.length ? nativeCore : packing.items,
-    bridgeRows ? mergedReferences : [], cultLinks);
-  const enclosure = boundaryEnclosure||fitNativeEnvelope(envelopeCore, translation);
+  const envelopeCore = nativeCore.length ? nativeCore : packing.items;
+  const enclosure = fitNativeEnvelope(envelopeCore, translation);
   translation = vector(enclosure.center);
   shellRadius = Math.max(enclosure.radius, pool?.radius || 0);
   const compactCoreRadius = shellRadius;
@@ -702,28 +455,7 @@ export function addV3Space(view, data, cultLayout) {
       if (!candidate) throw new Error("No clear zkFOL pool boundary position");
       pool.position.copy(candidate);
   }
-  if (migrationRow) migrationRow.requiredShellContact = false;
-  if (bridgeRow) bridgeRow.requiredShellContact = false;
-  if(boundaryEnclosure&&mergedReferences.length&&shellRadius>boundaryEnclosure.radius+1e-6){
-    const ids=new Set(mergedReferences.map(row=>row.id));
-    const cultCollides=createSphereCollisionQuery(view.supplyPacking.items.filter(row=>!ids.has(row.id)),1e-7);
-    const nativeCollides=createSphereCollisionQuery(packing.items,1e-7);
-    const plan=placeSharedOnBoundary(mergedReferences,{cult:{center:cultLayout.center,radius:cultLayout.shellRadius},
-      zkfol:{center:translation,radius:shellRadius},isClear:(p,r)=>!cultCollides(p,r)&&!nativeCollides(p,r)});
-    if(plan){const positions=new Map(plan.map(row=>[row.id,row.position]));
-      for(const {cultRow,hit}of singleShared.values())moveCultHolder(cultRow,hit,positions.get(cultRow.id));}
-  }
-  if (!bridgeRows) {
-    const separated = placeSeparateSupplies({ native: packing.items, center: translation, radius: shellRadius,
-      cultLayout, cultRows: view.supplyPacking.items, shared: mergedReferences, poolWethRadius });
-    translation = separated.center;
-    separated.trial.forEach((row, index) => { packing.items[index].position.copy(row.position); });
-    for (const row of separated.shared) {
-      const { cultRow, hit } = singleShared.get(addressKey(row.address));
-      moveCultHolder(cultRow, hit, row.position);
-    }
-    packing.stats.sharedBoundaryCompactUsed = separated.shared.length === mergedReferences.length && mergedReferences.length > 0;
-  }
+  translation = separateSupplyShells(packing.items, translation, shellRadius, cultLayout, pool, poolWethRadius);
   const poolRow = pool;
   let poolExterior = null;
   if (poolRow && poolWethRadius > 0) {
@@ -740,19 +472,10 @@ export function addV3Space(view, data, cultLayout) {
   if (teamPair) teamToken.position.copy(teamPair.inner);
   packing.stats.nativeEnvelopeOnly = true;
   packing.stats.nativeEnvelopeCount = packing.items.length;
-  packing.stats.migrationBridgeReferenceCount = 0;
-  packing.stats.migrationCultLinkCount = cultLinks.length;
-  packing.stats.migrationBridgeCultAddress = cultBridge ? addressKey(cultBridge.address) : null;
-  packing.stats.migrationBridgeZkfolAddress = bridgeRow ? addressKey(bridgeRow.address) : null;
-  packing.stats.migrationBridgeViaRecipient = Boolean(bridgeRows?.recipientAnchor);
-  packing.stats.envelopeContributorIds = zkfolEnvelopeItems(packing.items,
-    bridgeRows ? mergedReferences : [], cultLinks).map(item=>item.id);
-  packing.stats.mergedHolderCount = mergedReferences.length;
-  packing.stats.sharedBoundaryTargetCount=mergedReferences.length;
-  packing.stats.sharedBoundaryDockedCount=mergedReferences.filter(row=>Math.abs(vector(row.position).distanceTo(translation)+row.radius-shellRadius)<1e-5).length;
+  packing.stats.supplyShellGap = translation.distanceTo(cultLayout.center) - cultLayout.shellRadius - shellRadius;
   packing.stats.nativeCoreRadius = compactCoreRadius;
   packing.stats.poolHullPadding = shellRadius-compactCoreRadius;
-  packing.stats.enclosureContractionPolicy = "cult-shared";
+  packing.stats.enclosureContractionPolicy = "native-only";
   packing.stats.nativeShellRadiusBeforeFit = packing.radius;
   packing.center = { x: translation.x, y: translation.y, z: translation.z };
   packing.radius = shellRadius;
@@ -761,7 +484,6 @@ export function addV3Space(view, data, cultLayout) {
     opacity: 0.13, selection: zkfolOverview(data, model), parent: group
   });
   shell.userData.focusGroups = ["zkfol"];
-  const shared = new Map([...singleShared].map(([key,{hit}])=>[key,{...cultVisualForHit(hit),single:true}]));
   const referenceBalances = (address) => info.wallets.find((row) => addressKey(row.address) === addressKey(address));
   const selectionFor = (atom) => {
     const balances = balancesAt(atom.address);
@@ -787,18 +509,57 @@ export function addV3Space(view, data, cultLayout) {
     };
   };
   const visuals = new Map();
-  const selections = new Map();
   const batches = new Map();
+  const cultHolders = new Map(view.supplyPacking.items
+    .filter((row) => row.role === "holder" && row.address)
+    .map((row) => [addressKey(row.address), row]));
   const addRow = (row, position) => {
-    const selection = selectionFor(row);
+    let selection = selectionFor(row);
+    const address = addressKey(row.address);
     const groups = ["zkfol", ...(row.role === "burn" ? ["zkfol-burn"] : []),
       ...(row.role === "pool" ? ["zkfol-pool"] : []),
       ...(row.role === "migration" || walletDefinition(row.address, CONFIG.v3.wallets)?.migrationRecipient ? ["migration"] : []),
       ...(row.roles.length ? ["team"] : [])];
     const color = row.role === "burn" ? ASH : VIOLET;
     const visual = { position: position.clone(), radius: row.radius, color };
-    visuals.set(addressKey(row.address) || row.id, visual);
-    selections.set(addressKey(row.address) || row.id, selection);
+    visuals.set(address || row.id, visual);
+    let pair = null;
+    const cultHolder = row.role === "holder" || row.role === "migration" ? cultHolders.get(address) : null;
+    if (cultHolder && address !== taxAddress) {
+      const cultHit = cultHolderHit(view, address, cultHolder.id);
+      if (cultHit) {
+        const cultSelection = view.selectionForHit(cultHit);
+        const definition = walletDefinition(address, CONFIG.v3.wallets);
+        selection = {
+          ...cultSelection,
+          kicker: definition?.migration ? "MIGRATION · CULT × zkFOL"
+            : definition?.migrationRecipient ? "MIGRATION RECIPIENT · CULT × zkFOL" : "SHARED HOLDER · CULT × zkFOL",
+          description: "This address has a bubble in each supply. Each bubble is sized by the balance it represents.",
+          tokenAmount: undefined,
+          valueUsd: Number(cultSelection.valueUsd || 0) + Number(selection.valueUsd || 0),
+          metrics: [
+            ...cultSelection.metrics.filter(([label]) => label !== "Accounting"),
+            ["zkFOL", { amount: row.amount, symbol: "zkFOL" }],
+            ...selection.metrics.filter(([label]) => !["Wallet roles", "Also holds CULT", "Also holds dCULT", "Accounting"].includes(label)),
+            ["Accounting", "Each balance counted in its own supply"]
+          ]
+        };
+        const cultVisual = cultVisualForHit(cultHit);
+        const cultObject = cultHit.object;
+        pair = [{ ...cultVisual, color: cultObject.userData.selectionColor ?? cultObject.userData.instanceColor }, visual];
+        if (Number.isInteger(cultHit.instanceId)) {
+          cultObject.userData.instanceSelections[cultHit.instanceId] = selection;
+          (cultObject.userData.instanceGroupVisuals ||= {})[cultHit.instanceId] = pair;
+        } else {
+          cultObject.userData.selection = selection;
+          cultObject.userData.selectionGroupVisuals = pair;
+        }
+        (view.sharedWalletHits ||= new Map()).set(address, cultHit);
+        if (definition?.migration) {
+          addShimmer(view, view.supplyGroup, cultVisual.position, cultVisual.radius, ["migration", "team", "cult-space"]);
+        }
+      }
+    }
     registerGroups(view, groups, position);
     if (row.surfacePriority > 0 || row.role === "reserve" || row.dock || row.radius >= shellRadius * 0.047 || row.roles.length) {
       const mesh = addSphere(view, group, position, row.radius, color, selection, groups, 28);
@@ -828,18 +589,18 @@ export function addV3Space(view, data, cultLayout) {
         mesh.userData.keepTransparency = true;
       }
       if (row.roles.length) addShimmer(view, group, position, row.radius, groups);
+      if (pair) mesh.userData.selectionGroupVisuals = pair;
       visual.mesh = mesh;
     } else {
       const key = groups.slice().sort().join(":");
       if (!batches.has(key)) batches.set(key, { groups, color, rows: [] });
-      batches.get(key).rows.push({ row, position, selection });
+      batches.get(key).rows.push({ row, position, selection, pair });
     }
-    if (row.address && !["burn", "pool"].includes(row.role) && sharedAddresses.has(addressKey(row.address))) shared.set(addressKey(row.address), visual);
     return visual;
   };
   packing.items.forEach((row) => addRow(row, row.position));
   let externalExtent = shellRadius;
-  const docked = rows.filter((row) => row.dock&&!singleShared.has(addressKey(row.address)));
+  const docked = rows.filter((row) => row.dock);
   const dockedRows = [];
   const dockPosition = (radius, detached = false) => vector(dockOutsideCommunity({
     center: translation, shellRadius: shellRadius + (detached ? detachedMargin(shellRadius) : 0), radius, awayFrom: cultLayout.center,
@@ -916,6 +677,9 @@ export function addV3Space(view, data, cultLayout) {
     mesh.computeBoundingSphere();
     mesh.userData.instanceSelections = batch.map((row) => row.selection);
     mesh.userData.instanceVisuals = batch.map(({ row, position }) => ({ position: position.clone(), radius: row.radius }));
+    batch.forEach(({ pair }, index) => {
+      if (pair) (mesh.userData.instanceGroupVisuals ||= {})[index] = pair;
+    });
     mesh.userData.instanceColor = color;
     mesh.userData.focusGroups = groups;
     mesh.userData.disableFastFocus = true;
@@ -997,7 +761,7 @@ export function addV3Space(view, data, cultLayout) {
     if(partner&&Math.abs(position.distanceTo(partner.position)-radius-partner.radius)<1e-6){
       const pair=[partner,{position,radius,color:OUTFLOW}];
       referenceMesh.userData.selectionGroupVisuals=pair;
-      partner.mesh.userData.selectionGroupVisuals=pair;
+      partner.mesh.userData.selectionGroupVisuals ||= pair;
       referenceMesh.userData.connectedSelections=[partner.mesh.userData.selection];
       partner.mesh.userData.connectedSelections=[selection];
       selection.metrics.push(["Docked token wallet",partner.mesh.userData.selection.address],
@@ -1067,98 +831,6 @@ export function addV3Space(view, data, cultLayout) {
     marker.userData.markerOnly = true;
     marker.userData.keepTransparency = true;
     externalExtent = Math.max(externalExtent, position.distanceTo(translation) + radius);
-  }
-  // Associate the two physical token amounts of one address with one card.
-  for (const [key, zkVisual] of shared) {
-    const cultHit = singleShared.get(key)?.hit||cultHolderHit(view, key);
-    if (!cultHit) continue;
-    const cultVisual = cultVisualForHit(cultHit);
-    const balances = balancesAt(key);
-    const definition = walletDefinition(key, CONFIG.v3.wallets);
-    const trackedWallet = referenceBalances(key);
-    const otherAssets = (trackedWallet?.assets || []).filter((asset) => !["CULT", "zkFOL"].includes(asset.symbol));
-    const migration = key === CONFIG.v3.migration;
-    const migrationRecipient = Boolean(definition?.migrationRecipient);
-    const oldSelection = view.selectionForHit(cultHit);
-    const selection = {
-      ...oldSelection, space: migration ? "migration" : "cult", kind: "wallet", address: key,
-      title: definition?.label || oldSelection.title,
-      kicker: migration ? "MIGRATION · CULT × zkFOL" : migrationRecipient ? "MIGRATION RECIPIENT · CULT × zkFOL" : "SHARED HOLDER · CULT × zkFOL",
-      description: migration ? "Two connected token bubbles for one migration contract. Each balance is included once in its own token supply."
-        : migrationRecipient ? "The receiving wallet's CULT and zkFOL remain separate token bubbles. Its full CULT balance stays on the CULT side, separately visible from zkFOL."
-          : "One shared wallet in the overlap between CULT and zkFOL. Its size follows the combined token value; its colour follows the higher-value asset.",
-      tokenAmount: undefined,
-      valueUsd: (balances.cult + balances.dcult) * data.market.cultUsd + balances.zkfol * info.unitUsd,
-      metrics: [
-        ["CULT", { amount: balances.cult, symbol: "CULT" }],
-        ...(balances.dcult > 0 ? [["dCULT", { amount: balances.dcult, symbol: "dCULT" }]] : []),
-        ["zkFOL", { amount: balances.zkfol, symbol: "zkFOL" }],
-        ...(zkVisual.single ? [["Primary asset",singleShared.get(key).cultRow.sharedPrimary==="zkfol"?"zkFOL":singleShared.get(key).cultRow.sharedPrimary==="dcult"?"dCULT":"CULT"]] : []),
-        ...(definition?.roles.length ? [["Wallet roles", definition.roles.join(" · ")]] : []),
-        ...otherAssets.map((asset) => [asset.symbol, { amount: asset.amount, symbol: asset.symbol }]),
-        ...(trackedWallet && !trackedWallet.assetsComplete ? [["Other balances", "Partially available"]] : []),
-        ...oldSelection.metrics.filter(([label]) => ["Filter labels", "UNCX status", "Remaining in UNCX", "Withdrawable now"].includes(label)),
-        ["Accounting", "One balance per token supply"]
-      ]
-    };
-    const cultColor = cultHit.object.userData.selectionColor || cultHit.object.userData.instanceColor || cultVisual.color || 0xff5252;
-    const pair = [{ ...cultVisual, color: cultColor }, ...(zkVisual.single?[]:[zkVisual])];
-    if(zkVisual.single)(view.mergedWalletHits ||= new Map()).set(key,cultHit);
-    const linkedGroups = migration || migrationRecipient ? ["migration", "team"]
-      : ["shared-v3", ...(definition ? ["team"] : [])];
-    if (Number.isInteger(cultHit.instanceId)) {
-      cultHit.object.userData.instanceSelections[cultHit.instanceId] = selection;
-      (cultHit.object.userData.instanceGroupVisuals ||= {})[cultHit.instanceId] = pair;
-    } else {
-      cultHit.object.userData.selection = selection;
-      cultHit.object.userData.selectionGroupVisuals = pair;
-      cultHit.object.userData.focusGroups.push(...linkedGroups);
-      cultHit.object.userData.disableFastFocus = true;
-    }
-    if (!zkVisual.single&&zkVisual.mesh) {
-      zkVisual.mesh.userData.selection = selection;
-      zkVisual.mesh.userData.selectionGroupVisuals = pair;
-      zkVisual.mesh.userData.focusGroups.push(...linkedGroups);
-    } else if (!zkVisual.single) {
-      for (const batch of group.children.filter((child) => child.isInstancedMesh)) {
-        const index = batch.userData.instanceSelections.findIndex((entry) => addressKey(entry.address) === key);
-        if (index < 0) continue;
-        batch.userData.instanceSelections[index] = selection;
-        (batch.userData.instanceGroupVisuals ||= {})[index] = pair;
-      }
-    }
-    if (migration || migrationRecipient) {
-      addShimmer(view, view.supplyGroup, cultVisual.position, cultVisual.radius, ["migration", "team", "cult-space"]);
-      view.groupFocusAnchors.set("migration", cultVisual.position.clone().lerp(zkVisual.position, 0.5));
-    } else if (definition?.roles.length) {
-      addShimmer(view, view.supplyGroup, cultVisual.position, cultVisual.radius, linkedGroups);
-      registerGroups(view, ["shared-v3"], cultVisual.position);
-    }
-  }
-  // Once CULT has left the migration contract, its recipient becomes the
-  // contact on the CULT side. Keep both real addresses explicit in the cards.
-  if (cultBridge && bridgeRow && addressKey(cultBridge.address) !== addressKey(bridgeRow.address)) {
-    const cultHit = cultHolderHit(view, cultBridge.address);
-    const zkVisual = visuals.get(addressKey(bridgeRow.address));
-    if (cultHit && zkVisual?.mesh) {
-      const cultVisual = cultVisualForHit(cultHit);
-      const cultSelection = view.selectionForHit(cultHit);
-      const zkSelection = zkVisual.mesh.userData.selection;
-      cultSelection.metrics.push(["Migration bridge", "Remaining migration-linked CULT"], ["Linked zkFOL wallet", bridgeRow.address]);
-      zkSelection.metrics.push(["Migration bridge", "Remaining migration-linked CULT"], ["CULT wallet", cultBridge.address]);
-      zkSelection.description = "This wallet's remaining zkFOL touches the remaining migration-linked CULT held at the wallet shown below. The two addresses and token balances remain separate.";
-      const pair = [cultVisual, zkVisual];
-      if (Number.isInteger(cultHit.instanceId)) {
-        (cultHit.object.userData.instanceGroupVisuals ||= {})[cultHit.instanceId] = pair;
-      } else {
-        cultHit.object.userData.selectionGroupVisuals = pair;
-        cultHit.object.userData.connectedSelections = [zkSelection];
-      }
-      zkVisual.mesh.userData.selectionGroupVisuals = pair;
-      zkVisual.mesh.userData.connectedSelections = [cultSelection];
-      addShimmer(view, view.supplyGroup, cultVisual.position, cultVisual.radius, ["migration", "team", "cult-space"]);
-      view.groupFocusAnchors.set("migration", cultVisual.position.clone().lerp(zkVisual.position, .5));
-    }
   }
   for (const definition of CONFIG.v3.wallets.filter((wallet) => !wallet.migration)) {
     const hit = cultHolderHit(view, definition.address);

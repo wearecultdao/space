@@ -3,8 +3,8 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { CONFIG } from "./config.js?v=20261129-space-provenance";
 import { buildSupplyAtoms, buildSupplyPackingAtoms } from "./supply-model.js?v=20261129-space-provenance";
 import { packSpheres } from "./supply-packing.js?v=20261129-space-provenance";
-import { addV3Space } from "./v3-scene.js?v=20261201-team-exchange-returns";
-import { buildZkfolSupply, dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection, isMigrationCultAnchor } from "./v3-model.js?v=20261201-separate-supplies";
+import { addV3Space } from "./v3-scene.js?v=20261203-separate-wallet-supplies";
+import { dockMigrationPair, selectSurfaceAnchor, cultDisplayProjection, isMigrationCultAnchor } from "./v3-model.js?v=20261201-separate-supplies";
 
 const COLORS = Object.freeze({
   cult: 0xff5252,
@@ -613,7 +613,7 @@ export class UniverseScene {
     this.expandedLabels = {};
     this.supplyGroup = null;
     this.zkfolModel = null;
-    this.mergedWalletHits = new Map();
+    this.sharedWalletHits = new Map();
     this.zkfolPacking = null;
     this.outflowVisual = null;
     this.flowPulses = [];
@@ -833,7 +833,6 @@ export class UniverseScene {
       groups.push("team");
       if (definition.migration || definition.migrationRecipient) groups.push("migration");
     }
-    if (atom.sharedZkfol > 0) groups.push("zkfol", "shared-v3");
     return [...new Set(groups)];
   }
 
@@ -968,14 +967,8 @@ export class UniverseScene {
     const migrationPair = [recipientAtom, migrationAtom].filter(Boolean);
     const migrationPairIds = new Set(migrationPair.map((atom) => atom.id));
     const contactFirst = [...migrationPair].sort((a, b) => b.amount - a.amount || a.id.localeCompare(b.id))[0];
-    const sharedZk = new Map(data.zkfol?.available ? buildZkfolSupply(data.zkfol,CONFIG.v3).atoms
-      .filter(row=>row.address&&row.role==="holder"&&!CONFIG.v3.wallets.find(wallet=>wallet.address===row.address.toLowerCase())?.migrationRecipient)
-      .map(row=>[row.address.toLowerCase(),row]) : []);
-    const sharedAssigned = new Set();
     const input = display.atoms.map((atom) => ({
       ...atom,
-      sharedZkfol: atom.address && !sharedAssigned.has(atom.address.toLowerCase()) && !["burn","pool","treasury","unicrypt-claim","unicrypt-burn"].includes(atom.role)
-        ? (sharedAssigned.add(atom.address.toLowerCase()),sharedZk.get(atom.address.toLowerCase())?.amount||0) : 0,
       radius: Math.max(minimumDisplayRadius, theoreticalRadius * Math.cbrt(Math.max(0, atom.amount) / total)),
       clusterKey: migrationPairIds.has(atom.id)
         ? "migration-cult"
@@ -1030,15 +1023,6 @@ export class UniverseScene {
             : undefined,
       requiredContactClusters: atom.role === "treasury" ? ["cult", "dcult"] : []
     }));
-    input.forEach(item=>{
-      if(!(item.sharedZkfol>0))return;
-      const cultValue=Number(item.cult||0)*(data.market.cultUsd||0);
-      const dcultValue=Number(item.dcultClaim||0)*(data.market.cultUsd||0);
-      const zkValue=item.sharedZkfol*(data.zkfol.unitUsd||0);
-      item.sharedPrimary=zkValue>Math.max(cultValue,dcultValue)?"zkfol":dcultValue>cultValue?"dcult":item.unicryptActive?"unicrypt":"cult";
-      if(data.market.cultUsd>0&&data.zkfol.unitUsd>0)item.radius=Math.max(minimumDisplayRadius,theoreticalRadius*Math.cbrt((item.amount+zkValue/data.market.cultUsd)/total));
-      item.surfacePriority=Math.max(item.surfacePriority,35);
-    });
     const unicryptAnchor = selectSurfaceAnchor(input.filter((item) => item.unicryptActive));
     if (unicryptAnchor) {
       unicryptAnchorId = unicryptAnchor.id;
@@ -1329,7 +1313,6 @@ export class UniverseScene {
       cult: { color: COLORS.cult, opacity: 0.88, emissive: 0.075 },
       dcult: { color: COLORS.dcult, opacity: 0.9, emissive: 0.085 },
       mixed: { color: COLORS.mixed, selectionColor: COLORS.mixedMarker, opacity: 0.92, emissive: 0.11 },
-      zkfol: { color: 0xa28aff, opacity: 0.9, emissive: 0.1 },
       burn: { color: COLORS.burn, opacity: 1, emissive: BURN_VISUAL.solidEmissive },
       treasury: { color: COLORS.treasury, opacity: 0.96, emissive: 0.2 },
       pool: { color: COLORS.poolCult, opacity: 0.94, emissive: 0.14 },
@@ -1344,7 +1327,7 @@ export class UniverseScene {
     const supplyRows = [];
     const detailedThreshold = Math.max(0.34, radius * 0.052);
     packing.items.forEach((item) => {
-      const visualCategory = item.sharedPrimary || this.supplyVisualCategory(item);
+      const visualCategory = this.supplyVisualCategory(item);
       const row = {
         item,
         visualCategory,
@@ -1378,7 +1361,7 @@ export class UniverseScene {
       mesh.scale.setScalar(row.item.radius);
       mesh.userData.selection = row.selection;
       mesh.userData.supplyAtomId = row.item.id;
-      mesh.userData.selectionColor = row.item.sharedPrimary ? style.color : row.item.unicryptActive
+      mesh.userData.selectionColor = row.item.unicryptActive
         ? COLORS.unicrypt
         : style.selectionColor ?? style.color;
       mesh.userData.focusGroups = row.focusGroups;
@@ -2638,8 +2621,8 @@ export class UniverseScene {
     const roleReference = this.interactive.find((object) => object.userData.primaryWalletReference
       && String(object.userData.selection.address || "").toLowerCase() === normalized && this.isEffectivelyVisible(object));
     if (roleReference) return { object: roleReference, instanceId: null, distance: 0 };
-    const merged=this.mergedWalletHits?.get(normalized);
-    if(merged&&this.isEffectivelyVisible(merged.object))return {...merged,distance:0};
+    const shared = this.sharedWalletHits?.get(normalized);
+    if (shared && this.isEffectivelyVisible(shared.object)) return { ...shared, distance: 0 };
     const matches = (selection) => {
       if (!selection) return false;
       if (String(selection.address || "").toLowerCase() === normalized) return true;
